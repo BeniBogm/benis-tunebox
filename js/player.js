@@ -4,13 +4,14 @@ import { Queue } from './queue.js';
 // A moment of silence, used once to get iPhone's permission to play during the first tap.
 const SILENCE = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
 
-// iPhone puts the app to sleep about 10 seconds after its sound stops, and then play on the lock screen does nothing.
-// So while a song is paused and you are not in the app, it plays silence instead. Not forever, to save battery.
+// After a real pause, play on the lock screen gives no sound: iPhone says the song plays, but it does not move
+// (seen on an iPhone in December 2026). It may also put the app to sleep when there is no sound. So while a song is
+// paused and you are not in the app, it plays silence instead. Not forever, to save battery.
 const STAY_AWAKE = 30 * 60_000;
 
 let quietUrl = null;
 /** Two seconds of complete silence, made to be repeated. */
-export function quiet() {
+function quiet() {
   if (quietUrl) return quietUrl;
   const rate = 8000, samples = rate * 2, v = new DataView(new ArrayBuffer(44 + samples * 2));
   const text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
@@ -237,21 +238,22 @@ export class Player extends EventTarget {
   }
 
   #pausedOnLockScreen() {
-    if (!this.state.playing) return;
+    if (!this.state.playing && !this.#silent) return;
     this.#youPaused();
     this.#stayAwake();
   }
 
   /** Swaps the song for silence, so iPhone keeps the app awake and play still works later. */
   #stayAwake() {
-    if (!this.#silent) {
-      const { position, duration } = this.state;
-      this.#parked = { position, duration };
-      this.#silent = true;
-      this.#audio.loop = true;
-      this.#audio.src = quiet();
-    }
-    if (this.#audio.paused) this.#play();
+    const { position, duration } = this.state;
+    this.#parked = { position, duration };
+    this.#silent = true;
+    this.#audio.loop = true;
+    this.#audio.src = quiet();
+    this.#play();
+    // iPhone takes silence for a playing song, and its button would pause it. Only a change from "playing" to "paused"
+    // tells it otherwise, and after a pause in the app it is on "paused" already.
+    if (this.#session) this.#session.playbackState = 'playing';
     this.#changed();
   }
 

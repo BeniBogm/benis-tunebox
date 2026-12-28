@@ -5,15 +5,16 @@ import { equal, near, ok, test } from './harness.js';
 
 // Stands in for the phone's audio player, so a test can decide exactly when a song ends.
 class FakeAudio extends EventTarget {
-  paused = true; currentTime = 0; duration = 30; ended = false; loop = false; hasPlayed = false; #src = '';
+  paused = true; currentTime = 0; duration = 30; ended = false; loop = false; hasPlayed = false; stuck = false; onSound = () => {}; #src = '';
   constructor(log) { super(); this.log = log; }
   get src() { return this.#src; }
   set src(url) {
-    this.#src = url; this.currentTime = 0; this.ended = false; this.playbackRate = this.defaultPlaybackRate ?? 1; this.paused = true; if (url.startsWith('blob:')) this.log.push('src');
+    this.#src = url; this.currentTime = 0; this.ended = this.stuck = false; this.playbackRate = this.defaultPlaybackRate ?? 1; this.paused = true; if (url.startsWith('blob:')) this.log.push('src');
     setTimeout(() => { if (this.#src === url) this.dispatchEvent(new Event('loadedmetadata')); });
   }
   play() {
     this.paused = this.ended = false; this.hasPlayed = true;
+    this.onSound();
     this.dispatchEvent(new Event('play'));
     this.dispatchEvent(new Event('playing'));
     return Promise.resolve();
@@ -34,22 +35,32 @@ function setUp({ broken = [], speeds = {} } = {}) {
   const audio = new FakeAudio(log);
   const session = {
     metadata: null, shown: {}, buttons: new Set(),
+    // Any sound counts as playing, even silence. Saying "paused" only helps if you said "playing" before it.
+    looksPlaying: false, said: 'none',
+    get playbackState() { return this.said; },
+    set playbackState(state) { if (this.said === 'playing' && state !== 'playing') this.looksPlaying = false; this.said = state; },
     // iPhone forgets which buttons to show if it is told before any sound has played.
     setActionHandler(name, fn) { handlers[name] = fn; if (audio.hasPlayed) this.buttons[fn ? 'add' : 'delete'](name); },
     setPositionState(state) { this.shown = state; },
   };
   // On the lock screen, iPhone puts the app to sleep about 10 seconds after its sound stops. Then buttons do nothing.
   const press = button => { if (!audio.paused) return handlers[button](); };
+  // There is only one button for play and pause. What it does depends on what iPhone thinks is going on.
+  const pressMiddle = () => press(session.looksPlaying ? 'pause' : 'play');
+  audio.onSound = () => { session.looksPlaying = true; };
   const page = Object.assign(new EventTarget(), { hidden: false });
   const look = hidden => { page.hidden = hidden; page.dispatchEvent(new Event('visibilitychange')); };
   const leave = () => look(true), comeBack = () => look(false);
+  // A song that was really paused says it plays when you press play on the lock screen, but it does not move.
+  audio.addEventListener('pause', () => { audio.stuck = true; });
+  const hasSound = () => player.state.playing && !(audio.stuck && page.hidden);
   const player = new Player(audio, {
     loadAudio: async id => { log.push('load ' + id); if (broken.includes(id)) throw new Error('gone'); return new Blob([id]); },
     describe: id => ({ name: 'Song ' + id, artwork: null, speed: speeds[id] }),
     session, page,
   });
   player.addEventListener('problem', e => problems.push(e.detail.id));
-  return { log, problems, handlers, press, leave, comeBack, audio, session, player };
+  return { log, problems, handlers, press, pressMiddle, hasSound, leave, comeBack, audio, session, player };
 }
 const ABC = ['a', 'b', 'c'];
 
@@ -310,6 +321,36 @@ test('player: play on the lock screen works after a pause inside the app', async
   equal([log, audio.currentTime, audio.loop, player.state.playing], [['src'], 12, false, true], 'play does');
   comeBack(); player.toggle(); leave(); comeBack(); player.toggle(); await settle();
   equal([audio.currentTime, player.state.playing], [12, true], 'and so does play in the app');
+});
+
+test('player: one press on the lock screen brings the sound back, wherever you paused', async () => {
+  const { player, audio, pressMiddle, hasSound, leave, comeBack } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  audio.currentTime = 12;
+  leave();
+  await pressMiddle(); equal(player.state.playing, false, 'paused on the lock screen');
+  await pressMiddle(); await settle();
+  equal([hasSound(), audio.currentTime], [true, 12], 'sound after pausing on the lock screen');
+  comeBack(); player.toggle(); await settle();
+  equal(player.state.playing, false, 'paused in the app');
+  leave(); await settle();
+  await pressMiddle(); await settle();
+  equal([hasSound(), audio.currentTime], [true, 12], 'sound after pausing in the app');
+  comeBack(); player.toggle(); leave(); comeBack(); leave(); await settle();
+  await pressMiddle(); await settle();
+  equal([hasSound(), audio.currentTime], [true, 12], 'also after opening the app in between');
+});
+
+test('player: if iPhone still shows pause while paused, pressing it makes the next press play', async () => {
+  const { player, audio, session, pressMiddle, hasSound, leave } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  audio.currentTime = 12;
+  player.toggle(); leave(); await settle();
+  session.looksPlaying = true;
+  await pressMiddle(); await settle();
+  equal([player.state.playing, player.state.position], [false, 12], 'still paused');
+  await pressMiddle(); await settle();
+  equal([hasSound(), audio.currentTime], [true, 12], 'sound');
 });
 
 test('player: leaving the app only starts silence if you paused it yourself, not long ago', async () => {

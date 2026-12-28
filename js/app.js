@@ -4,6 +4,7 @@ import { openStore } from './db.js';
 import { openEditor } from './editor.js';
 import { extractSong } from './extract.js';
 import { Player } from './player.js';
+import { SoundNotes } from './soundnotes.js';
 import { statsScreen } from './stats-screen.js';
 import { Tally, addUp, byPlays } from './stats.js';
 import { trimSound } from './trim.js';
@@ -22,7 +23,7 @@ const state = {
   query: '',
   source: null,       // what is playing: 'songs' or a playlist id
 };
-let store, player;
+let store, player, soundNotes;
 
 const songById = id => state.songs.find(s => s.id === id);
 const listById = id => autoLists().find(p => p.id === id) ?? state.playlists.find(p => p.id === id);
@@ -289,8 +290,8 @@ function settingsScreen() {
       el('div', { class: 'line' }, el('span', {}, 'Space used'), space),
       el('div', { class: 'line' }, el('span', {}, 'App version'), version)),
     el('section', { class: 'group' },
-      el('h2', {}, 'No sound after a pause?'),
-      el('button', { class: 'line', onclick: () => { location.href = 'soundtest.html'; } }, icon('note'), el('span', {}, 'Do the sound test'))),
+      el('h2', {}, 'Last pause'),
+      el('p', { class: 'soft small notes' }, soundNotes.text() || 'Nothing yet')),
   ];
 }
 
@@ -620,14 +621,17 @@ async function start() {
     background.photoUrl = URL.createObjectURL(photo);
     applyBackground(background.choice, background.photoUrl);
   }
+  soundNotes = new SoundNotes($('audio'));
   player = new Player($('audio'), {
+    session: soundNotes.session,
     // The cover is fetched together with the sound, so the lock screen has it straight away.
     loadAudio: async id => (await Promise.all([store.getAudio(id), coverUrl(id)]))[0],
     describe: id => ({ name: songById(id)?.name ?? '', artwork: coverUrls.get(id)?.url ?? null, speed: songById(id)?.speed }),
   });
   player.addEventListener('start', e => { const song = songById(e.detail.id); if (song) tally.start(song.id, playTime(song)); });
   player.addEventListener('change', () => { showPlaying(); if (!player.state.playing) tally.flush(); });
-  player.addEventListener('time', () => { tally.tick(player.state.position, player.state.speed); showTime(); });
+  soundNotes.position = () => player.state.position;
+  player.addEventListener('time', () => { soundNotes.moved(); tally.tick(player.state.position, player.state.speed); showTime(); });
   document.addEventListener('visibilitychange', () => tally.flush());
   window.addEventListener('pagehide', () => tally.flush());
   player.addEventListener('problem', e => toast(`“${songById(e.detail.id)?.name ?? 'A song'}” would not play, so it was skipped.`));
