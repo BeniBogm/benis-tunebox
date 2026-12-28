@@ -5,14 +5,19 @@ import { equal, near, ok, test } from './harness.js';
 
 // Stands in for the phone's audio player, so a test can decide exactly when a song ends.
 class FakeAudio extends EventTarget {
-  paused = true; currentTime = 0; duration = 30; ended = false; calls = []; #src = '';
+  paused = true; currentTime = 0; duration = 30; ended = false; loop = false; hasPlayed = false; #src = '';
   constructor(log) { super(); this.log = log; }
   get src() { return this.#src; }
   set src(url) {
     this.#src = url; this.currentTime = 0; this.ended = false; this.playbackRate = this.defaultPlaybackRate ?? 1; this.paused = true; if (url.startsWith('blob:')) this.log.push('src');
     setTimeout(() => { if (this.#src === url) this.dispatchEvent(new Event('loadedmetadata')); });
   }
-  play() { this.calls.push('play'); this.paused = this.ended = false; this.dispatchEvent(new Event('play')); return Promise.resolve(); }
+  play() {
+    this.paused = this.ended = false; this.hasPlayed = true;
+    this.dispatchEvent(new Event('play'));
+    this.dispatchEvent(new Event('playing'));
+    return Promise.resolve();
+  }
   pause() { if (!this.paused) { this.paused = true; this.dispatchEvent(new Event('pause')); } }
   removeAttribute() { this.#src = ''; }
   load() {}
@@ -27,16 +32,21 @@ const settle = () => new Promise(r => setTimeout(r, 20));
 function setUp({ broken = [], speeds = {} } = {}) {
   const log = [], problems = [], handlers = {};
   const audio = new FakeAudio(log);
-  const buttons = [];
-  const session = { metadata: null, setActionHandler: (name, fn) => { handlers[name] = fn; buttons.push([name, fn !== null]); }, setPositionState() {} };
-  const soundSession = { set type(kind) { audio.calls.push(kind); } };
+  const session = {
+    metadata: null, shown: {}, buttons: new Set(),
+    // iPhone forgets which buttons to show if it is told before any sound has played.
+    setActionHandler(name, fn) { handlers[name] = fn; if (audio.hasPlayed) this.buttons[fn ? 'add' : 'delete'](name); },
+    setPositionState(state) { this.shown = state; },
+  };
+  // On the lock screen, iPhone puts the app to sleep about 10 seconds after its sound stops. Then buttons do nothing.
+  const press = button => { if (!audio.paused) return handlers[button](); };
   const player = new Player(audio, {
     loadAudio: async id => { log.push('load ' + id); if (broken.includes(id)) throw new Error('gone'); return new Blob([id]); },
     describe: id => ({ name: 'Song ' + id, artwork: null, speed: speeds[id] }),
-    session, soundSession,
+    session,
   });
   player.addEventListener('problem', e => problems.push(e.detail.id));
-  return { log, problems, handlers, buttons, audio, session, player };
+  return { log, problems, handlers, press, audio, session, player };
 }
 const ABC = ['a', 'b', 'c'];
 
@@ -129,7 +139,7 @@ test('player: the lock screen shows the song and its buttons work', async () => 
   equal(session.playbackState, 'paused', 'after pause');
   handlers.play();
   equal(session.playbackState, 'playing', 'after play');
-  ok(!('seekforward' in handlers) && !('seekbackward' in handlers), 'iPhone would show skip-10-seconds instead of next');
+  ok(!handlers.seekforward && !handlers.seekbackward, 'iPhone would show skip-10-seconds instead of next');
 });
 
 test('player: moving songs in the playing list changes what comes next', async () => {
@@ -194,92 +204,112 @@ test('player: says when a song starts, also when it repeats or restarts', async 
   equal(starts, ['a', 'a', 'a', 'b', 'b'], 'playing again after the end counts');
 });
 
-// After a pause iPhone may play without any sound, and forget the next and back buttons, until it is told everything again.
-const AWAKE = ['transient-solo', 'playback', 'play'];
-
-test('player: play after a pause brings the sound back, from the same place', async () => {
-  const { player, audio, log, handlers } = setUp({ speeds: { a: 0.8 } });
+test('player: play on the lock screen still works after a long pause there', async () => {
+  const { player, audio, press, session, log } = setUp({ speeds: { a: 0.8 } });
   const starts = [];
   player.addEventListener('start', e => starts.push(e.detail.id));
   await player.playFrom(ABC, 'a'); await settle();
-  equal(audio.calls.filter(c => c !== 'play'), [], 'nothing special on the first play');
   audio.currentTime = 12;
-  handlers.pause();
-  log.length = audio.calls.length = 0;
-  handlers.play();
-  equal(audio.calls, AWAKE, 'told before it plays');
-  equal(log, ['src'], 'the same song, put in again');
-  audio.currentTime = 0;                       // some phones only accept a position once they know the song
-  equal([player.state.position, player.state.duration], [12, 30], 'the bar does not jump meanwhile');
-  audio.dispatchEvent(new Event('loadedmetadata'));
-  equal([audio.currentTime, player.state.position, player.state.playing, audio.playbackRate], [12, 12, true, 0.8], 'goes on');
-  equal(starts, ['a'], 'does not count as a new start');
+  await press('pause'); await settle();
+  equal([player.state.playing, player.state.position, player.state.duration], [false, 12, 30], 'the app shows it as paused');
+  equal([session.playbackState, session.shown.position, session.shown.duration], ['paused', 12, 30], 'and so does the lock screen');
+  equal([audio.paused, audio.loop, audio.src.startsWith('blob:')], [false, true, true], 'while silence keeps the app awake');
+  audio.currentTime = 1.5;                     // the silence runs
+  equal(player.state.position, 12, 'the song stays where it was');
+  log.length = 0;
+  await press('play');
+  equal([log, audio.loop, player.state.position, player.state.playing], [['src'], false, 12, true], 'the song is back');
+  await settle();
+  equal([audio.currentTime, player.state.position, audio.playbackRate, session.playbackState], [12, 12, 0.8, 'playing'], 'and goes on');
+  equal(starts, ['a'], 'without counting as a new start');
 });
 
-test('player: play after a pause brings the lock screen buttons back', async () => {
-  const { player, buttons, handlers } = setUp();
-  await player.playFrom(ABC, 'a'); await settle();
-  handlers.pause();
-  buttons.length = 0;
-  handlers.play();
-  await new Promise(r => setTimeout(r, 200));
-  equal(buttons, [['seekto', false], ['seekto', true]], 'one goes and comes back, which makes the phone read them all again');
-});
-
-test('player: a song that follows by itself leaves the sound settings alone', async () => {
-  const { player, audio } = setUp();
-  await player.playFrom(ABC, 'a'); await settle();
-  audio.finish(); await settle();
-  audio.finish(); await settle();
-  equal([player.state.id, audio.calls.filter(c => c !== 'play')], ['c', []], 'a locked phone could stop if these change while playing');
-});
-
-test('player: after a pause, another song or the end of the list has sound too', async () => {
-  const { player, audio, log } = setUp();
-  await player.playFrom(ABC, 'b'); await settle();
-  player.pause();
-  log.length = audio.calls.length = 0;
-  await player.next(); await settle();
-  equal([audio.calls, log.filter(x => x === 'src').length, player.state.id], [AWAKE, 1, 'c'], 'next song');
-  audio.currentTime = 30;
-  audio.finish();
-  audio.calls.length = 0;
-  player.toggle();
-  audio.dispatchEvent(new Event('loadedmetadata'));
-  equal([audio.calls, audio.currentTime, player.state.playing], [AWAKE, 0, true], 'played again after the end, from the start');
-});
-
-test('player: jumping in the song right after pressing play is kept', async () => {
-  const { player, audio } = setUp();
+test('player: next, back and jumping work from the lock screen after a long pause', async () => {
+  const { player, audio, press, session } = setUp();
   await player.playFrom(ABC, 'a'); await settle();
   audio.currentTime = 12;
-  player.pause(); player.toggle();
+  await press('pause');
+  await press('nexttrack'); await settle();
+  equal([player.state.id, player.state.playing, audio.loop, audio.currentTime], ['b', true, false, 0], 'next');
+  audio.currentTime = 12;
+  await press('pause');
   player.seek(20);
-  audio.dispatchEvent(new Event('loadedmetadata'));
-  equal(audio.currentTime, 20, 'position');
+  equal([player.state.playing, player.state.position, session.shown.position], [false, 20, 20], 'jumping while paused');
+  await press('play');
+  player.seek(25); await settle();             // and again before the song is back in
+  equal([audio.currentTime, player.state.playing], [25, true], 'plays from there');
 });
 
-test('player: after the end, going back into the song plays from there', async () => {
-  const { player, audio } = setUp();
-  await player.playFrom(['a'], 'a'); await settle();
-  audio.finish();
-  player.seek(9);
-  audio.ended = false;                         // as on a real phone
-  player.toggle();
-  audio.dispatchEvent(new Event('loadedmetadata'));
-  equal([audio.currentTime, player.state.playing], [9, true], 'position');
-});
-
-test('player: when the phone starts the music again by itself, nothing is changed while it plays', async () => {
-  const { player, audio } = setUp();
+test('player: pressing pause twice on the lock screen never starts the music', async () => {
+  const { player, audio, press } = setUp();
   await player.playFrom(ABC, 'a'); await settle();
-  audio.pause(); await audio.play();           // a phone call came and went
-  audio.dispatchEvent(new Event('playing'));
-  await player.next(); await settle();
-  equal(audio.calls.filter(c => c !== 'play'), [], 'sound settings');
+  audio.currentTime = 12;
+  await press('pause'); await press('pause'); await settle();
+  equal([player.state.playing, player.state.position], [false, 12], 'state');
 });
 
-test('player: with real songs, a pause and play goes on from the same place and then into the next song', async () => {
+test('player: the silence stops by itself after a while, and when another app plays something', async () => {
+  const realNow = Date.now;
+  try {
+    const { player, audio, press } = setUp();
+    await player.playFrom(ABC, 'a'); await settle();
+    audio.currentTime = 12;
+    await press('pause');
+    Date.now = () => realNow() + 29 * 60_000; audio.dispatchEvent(new Event('timeupdate'));
+    equal(audio.paused, false, 'after 29 minutes');
+    Date.now = () => realNow() + 31 * 60_000; audio.dispatchEvent(new Event('timeupdate'));
+    equal([audio.paused, player.state.playing, player.state.position], [true, false, 12], 'after 31 minutes');
+    player.toggle(); await settle();
+    equal([audio.currentTime, player.state.playing], [12, true], 'the app can still play it');
+    await press('pause'); audio.pause();       // another app takes over the sound
+    equal([player.state.playing, player.state.position], [false, 12], 'taken over');
+    player.toggle(); await settle();
+    equal([audio.currentTime, player.state.playing], [12, true], 'and played again');
+  } finally { Date.now = realNow; }
+});
+
+test('player: if the silence cannot play, the song is only paused, not skipped', async () => {
+  const { player, press, audio, problems } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  audio.currentTime = 12;
+  await press('pause');
+  audio.paused = true; audio.dispatchEvent(new Event('error'));
+  equal([player.state.id, player.state.playing, problems], ['a', false, []], 'state');
+  player.toggle(); await settle();
+  equal([audio.currentTime, player.state.playing], [12, true], 'plays on');
+});
+
+test('player: a pause inside the app is a real pause', async () => {
+  const { player, audio, log } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  log.length = 0;
+  player.toggle();
+  equal([audio.paused, log], [true, []], 'paused');
+  player.toggle();
+  equal([player.state.playing, log], [true, []], 'playing again');
+});
+
+test('player: a song that is trimmed or deleted during a long pause is handled', async () => {
+  const { player, press, audio, session } = setUp();
+  await player.playFrom(['a', 'b'], 'a'); await settle();
+  audio.currentTime = 12;
+  await press('pause');
+  await player.songEdited('a', { newSound: true });
+  equal(player.state.playing, false, 'still paused after trimming');
+  await player.toggle(); await settle();
+  equal([player.state.id, player.state.playing, player.state.position, audio.loop], ['a', true, 0, false], 'plays the trimmed song');
+  await press('pause');
+  await player.songDeleted('a');
+  equal([player.state.id, player.state.playing, session.metadata, audio.paused, audio.loop], [null, false, null, true, false], 'after deleting');
+});
+
+test('player: next and back show on the lock screen from the very first song', async () => {
+  const { player, session } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  equal([...session.buttons].sort(), ['nexttrack', 'pause', 'play', 'previoustrack', 'seekto'], 'buttons');
+});
+
+test('player: with real songs, play after a pause on the lock screen goes on from the same place, then into the next song', async () => {
   const songs = {};
   for (const id of ['a', 'b']) songs[id] = await extractSong(await makeClip({ seconds: 4 }));
   const audio = Object.assign(new Audio(), { muted: true });      // browsers let a test play without a tap if it is muted
@@ -295,11 +325,13 @@ test('player: with real songs, a pause and play goes on from the same place and 
   };
   await player.playFrom(['a', 'b'], 'a');
   await until('the first song to play', () => player.state.position > 1);
-  handlers.pause(); await wait(300);
+  handlers.pause();
   const at = player.state.position;
-  player.addEventListener('time', () => positions.push(audio.currentTime));
+  player.addEventListener('time', () => positions.push(player.state.position));
   player.addEventListener('change', () => positions.push(player.state.position));
-  handlers.play();
+  await wait(2600);                            // longer than the silence, so it has to repeat
+  equal([audio.paused, player.state.playing, player.state.position], [false, false, at], 'awake, but paused');
+  handlers.play(); handlers.pause(); handlers.play();      // fumbling with the buttons
   await until('it to go on', () => player.state.position > at + 0.5);
   ok(Math.min(...positions) >= at - 0.05, `never jumps back from ${at}: ${positions}`);
   equal(audio.playbackRate, 1.25, 'still at its own speed');
