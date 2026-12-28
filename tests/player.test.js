@@ -30,7 +30,7 @@ class FakeAudio extends EventTarget {
 }
 const settle = () => new Promise(r => setTimeout(r, 20));
 
-function setUp({ broken = [], speeds = {} } = {}) {
+function setUp({ broken = [], speeds = {}, details = {} } = {}) {
   const log = [], problems = [], handlers = {};
   const audio = new FakeAudio(log);
   const session = {
@@ -56,7 +56,7 @@ function setUp({ broken = [], speeds = {} } = {}) {
   const hasSound = () => player.state.playing && !(audio.stuck && page.hidden);
   const player = new Player(audio, {
     loadAudio: async id => { log.push('load ' + id); if (broken.includes(id)) throw new Error('gone'); return new Blob([id]); },
-    describe: id => ({ name: 'Song ' + id, artwork: null, speed: speeds[id] }),
+    describe: id => ({ name: 'Song ' + id, speed: speeds[id], ...details[id] }),
     session, page,
   });
   player.addEventListener('problem', e => problems.push(e.detail.id));
@@ -406,7 +406,7 @@ test('player: with real songs, play after a pause on the lock screen goes on fro
   const handlers = {}, positions = [], wait = ms => new Promise(r => setTimeout(r, ms));
   const player = new Player(audio, {
     loadAudio: async id => new Blob([songs[id].buffer], { type: songs[id].type }),
-    describe: id => ({ name: id, artwork: null, speed: 1.25 }),
+    describe: id => ({ name: id, speed: 1.25 }),
     session: { metadata: null, setActionHandler: (name, fn) => { handlers[name] = fn; }, setPositionState() {} },
   });
   const until = async (what, isTrue) => {
@@ -428,4 +428,72 @@ test('player: with real songs, play after a pause on the lock screen goes on fro
   await until('the next song', () => player.state.id === 'b' && player.state.position > 0.2);
   near(audio.duration, 4, 0.2, 'length of the next song');
   await player.songDeleted('a'); await player.songDeleted('b');
+});
+
+test('player: the lock screen shows the artist and both addresses of the cover, also after a change', async () => {
+  const details = { a: { artist: 'Wham!', covers: ['https://x.test/cover/a?v=1', 'blob:https://x.test/1'] } };
+  const { player, session } = setUp({ details });
+  const shown = () => [session.metadata.artist, session.metadata.artwork.map(p => p.src)];
+  await player.playFrom(ABC, 'a'); await settle();
+  equal(shown(), ['Wham!', details.a.covers], 'at first');
+  details.a = { artist: '', covers: [] };
+  player.songEdited('a', { newSound: false });
+  equal(shown(), ['Benis Tunebox', []], 'after the change');
+  const same = session.metadata;
+  player.seek(5); player.pause();
+  ok(session.metadata === same, 'sent again although nothing changed');
+});
+
+test('player: a song chosen to play next comes first, then the list goes on', async () => {
+  const { player, audio, log } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  await player.playNext('z'); await settle();
+  equal(player.state.chosen, ['z'], 'waiting');
+  ok(log.includes('load z'), 'got ready ahead of time');
+  const heard = [];
+  for (let i = 0; i < 3; i++) { audio.finish(); heard.push(player.state.id); await settle(); }
+  equal([heard, player.state.chosen], [['z', 'b', 'c'], []], 'order');
+});
+
+test('player: play next still counts after picking another song, and can be taken back', async () => {
+  const { player, audio } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  await player.playNext('z');
+  await player.playFrom(['x', 'y'], 'x'); await settle();
+  audio.finish(); await settle();
+  equal(player.state.id, 'z', 'after picking another song');
+  await player.playNext('a'); await player.dontPlayNext('a'); await settle();
+  audio.finish(); await settle();
+  equal(player.state.id, 'y', 'after taking it back');
+});
+
+test('player: play next starts right away when nothing is playing any more', async () => {
+  const { player, audio } = setUp();
+  await player.playNext('z'); await settle();
+  equal([player.state.id, player.state.playing], ['z', true], 'nothing loaded');
+  audio.finish(); await settle();
+  equal(player.state.playing, false, 'stopped at the end');
+  await player.playNext('b'); await settle();
+  equal([player.state.id, player.state.playing], ['b', true], 'after the end');
+});
+
+test('player: play next waits its turn during a pause on the lock screen', async () => {
+  const { player, press, pressMiddle, audio, leave } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  await player.playNext('z');
+  leave(); pressMiddle(); await settle();
+  equal([player.state.id, player.state.playing], ['a', false], 'paused');
+  pressMiddle(); await settle();
+  equal([player.state.id, player.state.playing], ['a', true], 'same song goes on');
+  await press('nexttrack'); await settle();
+  equal([player.state.id, player.state.playing], ['z', true], 'next button');
+});
+
+test('player: a chosen song that is deleted or broken is skipped', async () => {
+  const { player, audio, problems } = setUp({ broken: ['z'] });
+  await player.playFrom(ABC, 'a'); await settle();
+  await player.playNext('z'); await player.playNext('y'); await settle();
+  player.songDeleted('y');
+  audio.finish(); await settle();
+  equal([player.state.id, problems], ['b', ['z']], 'goes on with the list');
 });

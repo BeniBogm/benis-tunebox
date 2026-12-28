@@ -59,3 +59,44 @@ test('queue: moving, adding and removing songs while the list is playing', () =>
   gone.update(['b', 'c']);
   equal(playOut(gone, 'off'), 'abc', 'playing song was taken out of the list');
 });
+
+test('queue: chosen songs play in the order you chose them, before the rest', () => {
+  const q = new Queue(ABC, 'a');
+  q.choose('x'); q.choose('y'); q.choose('b');
+  equal(playOut(q, 'off'), 'axybbc', 'heard');
+});
+test('queue: choosing a song again moves it, and it can be taken away', () => {
+  const q = new Queue(ABC, 'a');
+  q.choose('x'); q.choose('y'); q.choose('x');
+  equal(q.chosen, ['y', 'x'], 'moved');
+  q.unchoose('y');
+  equal([q.chosen, q.upNext('off')], [['x'], 'x'], 'taken away');
+});
+test('queue: a chosen song also goes before repeating', () => {
+  const one = new Queue(ABC, 'a'), all = new Queue(ABC, 'c');
+  one.choose('x'); all.choose('x');
+  equal([playOut(one, 'one', 4), playOut(all, 'all', 5)], ['axxx', 'cxabc'], 'heard');
+});
+test('queue: next and back around a chosen song', () => {
+  const q = new Queue(ABC, 'a');
+  q.choose('x');
+  equal([q.skip(), q.back(), q.skip(), q.skip(), q.skip()], ['x', 'a', 'b', 'c', 'a'], 'moves');
+});
+test('queue: shuffling and changing the list while a chosen song plays', () => {
+  const q = new Queue(ABC, 'a');
+  q.choose('x'); q.skip();
+  q.setShuffle(true);
+  equal(q.current, 'x', 'still playing');
+  equal(playOut(q, 'off').split('').sort().join(''), 'bcx', 'the rest once each');
+  const r = new Queue(ABC, 'a');
+  r.choose('x'); r.skip(); r.update(['c', 'a', 'b']);
+  equal(playOut(r, 'off'), 'xb', 'new order');
+});
+test('queue: deleting a chosen song', () => {
+  const q = new Queue(ABC, 'a');
+  q.choose('x'); q.choose('b'); q.remove('b');
+  equal(playOut(q, 'off'), 'axc', 'while waiting');
+  const r = new Queue(ABC, 'a');
+  r.choose('x'); r.choose('y'); r.skip(); r.remove('x');
+  equal(playOut(r, 'off'), 'ybc', 'while playing');
+});

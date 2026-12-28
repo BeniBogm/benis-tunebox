@@ -48,13 +48,21 @@ export async function makeClip({ seconds = 3, soundTracks = 1, name = 'clip.mp4'
 }
 
 export function makeWav({ seconds = 1, name = 'sound.wav', hz = 330 } = {}) {
-  const n = 22050 * seconds, v = new DataView(new ArrayBuffer(44 + n * 2));
+  return wav(name, 22050, seconds, t => 0.18 * Math.sin(2 * Math.PI * hz * t));
+}
+
+/** `tones` is [[pitch, loudness], ...]. */
+export const makeTones = ({ seconds, tones }) =>
+  wav('tones.wav', 44100, seconds, t => tones.reduce((sum, [hz, loud]) => sum + loud * Math.sin(2 * Math.PI * hz * t), 0));
+
+function wav(name, rate, seconds, at) {
+  const n = rate * seconds, v = new DataView(new ArrayBuffer(44 + n * 2));
   const text = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
   text(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); text(8, 'WAVEfmt ');
   v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, 22050, true); v.setUint32(28, 44100, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
   text(36, 'data'); v.setUint32(40, n * 2, true);
-  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, 6000 * Math.sin((2 * Math.PI * hz * i) / 22050), true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, 32767 * at(i / rate), true);
   return new File([v.buffer], name, { type: 'audio/wav' });
 }
 

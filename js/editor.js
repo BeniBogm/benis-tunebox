@@ -1,4 +1,5 @@
-// The "Edit song" sheet: keep only the part you like, and make it slower or faster.
+// The "Edit song" sheet: keep only the part you like, make it slower or faster, and change the bass.
+import { MOST_BASS, bassName, bassSteps } from './bass.js';
 import { setSpeed } from './player.js';
 import { soundWave } from './trim.js';
 import { el, icon, openSheet, setIcon } from './ui.js';
@@ -12,10 +13,10 @@ const exact = t => {
 export const speedName = speed =>
   speed === 1 ? 'Normal speed' : `${speed < 1 ? 'Slowed' : 'Sped up'} · ${speed.toFixed(2).replace(/0$/, '')}×`;
 
-/** `onSave({start, end, speed})` does the saving. If it fails, its message is shown and the sheet stays open. */
-export function openEditor({ name, sound, total, start, end, speed, onPreview, onSave }) {
+/** `onSave({start, end, speed, bass})` does the saving. If it fails, its message is shown and the sheet stays open. */
+export function openEditor({ name, sound, total, start, end, speed, bass, onPreview, onSave }) {
   const shortest = Math.min(1, total / 2);
-  const now = { start, end, speed };
+  const now = { start, end, speed, bass };
   const url = URL.createObjectURL(sound);
   const audio = new Audio(url);
   audio.preload = 'auto';
@@ -99,6 +100,7 @@ export function openEditor({ name, sound, total, start, end, speed, onPreview, o
     audio.currentTime = seconds;
     setSpeed(audio, now.speed);
     audio.play().catch(() => {});
+    hearBass();
   }
   const watch = setInterval(() => {
     if (!audio.paused && audio.currentTime >= now.end) {
@@ -110,17 +112,59 @@ export function openEditor({ name, sound, total, start, end, speed, onPreview, o
     setIcon(playButton, audio.paused ? 'play' : 'pause', audio.paused ? 'Listen' : 'Pause');
   }, 40);
 
-  // ---------- speed ----------
-  const slider = el('input', { class: 'bar', type: 'range', min: 0.5, max: 1.5, step: 0.05, value: speed, 'aria-label': 'Speed' });
-  const speedLabel = el('span', { class: 'speed-label' });
-  const changeSpeed = value => {
-    now.speed = Math.round(value * 100) / 100;
-    slider.value = now.speed;
-    setSpeed(audio, now.speed);
-    show();
-  };
-  slider.addEventListener('input', () => changeSpeed(Number(slider.value)));
-  const normal = el('button', { type: 'button', class: 'text-button small', onclick: () => changeSpeed(1) }, 'Reset');
+  // ---------- bass while listening ----------
+  let context = null, live = null, joining = false;
+  async function hearBass() {
+    if (live) live.set(now.bass, now.speed);
+    if (!now.bass && !live) return;
+    context ??= new AudioContext();
+    context.resume().catch(() => {});
+    if (live || joining || audio.paused) return;
+    // iPhone may only allow this right after a tap. Until it does, leave the sound alone, or it would go silent.
+    joining = true;
+    for (let i = 0; i < 20 && context.state !== 'running'; i++) await new Promise(r => setTimeout(r, 50));
+    joining = false;
+    if (context.state !== 'running') return;
+    live = bassSteps(context);
+    live.set(now.bass, now.speed);
+    context.createMediaElementSource(audio).connect(live.input);
+    live.output.connect(context.destination);
+  }
+
+  // ---------- speed and bass ----------
+  function slider({ key, label, min, max, step, normal, low, high, words, onChange }) {
+    const bar = el('input', { class: 'bar', type: 'range', min, max, step, value: now[key], 'aria-label': label });
+    const text = el('span', { class: 'slider-label' });
+    const change = value => {
+      now[key] = Math.round(value * 100) / 100;
+      bar.value = now[key];
+      onChange();
+      show();
+    };
+    bar.addEventListener('input', () => change(Number(bar.value)));
+    bar.addEventListener('change', onChange);
+    const reset = el('button', { type: 'button', class: 'text-button small', 'aria-label': `Reset ${label.toLowerCase()}`, onclick: () => change(normal) }, 'Reset');
+    return {
+      node: el('div', {}, el('div', { class: 'between' }, text, reset), bar,
+        el('div', { class: 'between small soft', 'aria-hidden': 'true' }, el('span', {}, low), el('span', {}, high))),
+      show() {
+        text.textContent = words(now[key]);
+        reset.hidden = now[key] === normal;
+        bar.style.setProperty('--part', `${((now[key] - min) / (max - min)) * 100}%`);
+        bar.setAttribute('aria-valuetext', words(now[key]));
+      },
+    };
+  }
+  const sliders = [
+    slider({
+      key: 'speed', label: 'Speed', min: 0.5, max: 1.5, step: 0.05, normal: 1, low: 'Slower', high: 'Faster', words: speedName,
+      onChange: () => { setSpeed(audio, now.speed); hearBass(); },
+    }),
+    slider({
+      key: 'bass', label: 'Bass', min: -MOST_BASS, max: MOST_BASS, step: 1, normal: 0, low: 'Less', high: 'More', words: bassName,
+      onChange: hearBass,
+    }),
+  ];
 
   // ---------- the rest ----------
   const length = el('span', { class: 'soft' });
@@ -156,10 +200,7 @@ export function openEditor({ name, sound, total, start, end, speed, onPreview, o
     }
     length.textContent = `${exact((now.end - now.start) / now.speed)} long`;
     whole.hidden = now.start < 0.05 && now.end > total - 0.05;
-    speedLabel.textContent = speedName(now.speed);
-    normal.hidden = now.speed === 1;
-    slider.style.setProperty('--part', `${(now.speed - 0.5) * 100}%`);
-    slider.setAttribute('aria-valuetext', speedName(now.speed));
+    sliders.forEach(s => s.show());
   }
 
   const sheet = openSheet(`Edit ${name}`, el('div', { class: 'stack editor' },
@@ -167,8 +208,7 @@ export function openEditor({ name, sound, total, start, end, speed, onPreview, o
     wave,
     el('div', { class: 'edges' }, times.startRow, playButton, times.endRow),
     el('div', { class: 'between' }, length, whole),
-    el('div', { class: 'speed' }, el('div', { class: 'between' }, speedLabel, normal), slider,
-      el('div', { class: 'between small soft', 'aria-hidden': 'true' }, el('span', {}, 'Slower'), el('span', {}, 'Faster'))),
+    sliders.map(s => s.node),
     problem,
     el('div', { class: 'pair' }, cancel, save)), { dismissable: false });
 
@@ -179,6 +219,7 @@ export function openEditor({ name, sound, total, start, end, speed, onPreview, o
   sheet.closed.then(() => {
     clearInterval(watch);
     audio.pause();
+    context?.close();
     audio.removeAttribute('src');
     audio.load();
     URL.revokeObjectURL(url);

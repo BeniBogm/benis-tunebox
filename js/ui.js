@@ -37,6 +37,7 @@ const ICONS = {
   scissors: '<circle cx="6.500" cy="7" r="2.500"/><circle cx="6.500" cy="17" r="2.500"/><path d="M8.700 8.300 19 16.500M8.700 15.700 19 7.500"/>',
   stats: '<path d="M6 19v-6M12 19V5M18 19v-9"/>',
   bars: '<path d="M7 10v6M12 6v10M17 12v4"/>',
+  playNext: '<path d="M13 6h7M13 12h7M13 18h7M4 6v3.500a2.500 2.500 0 0 0 2.500 2.500H9.500M7 9l3 3-3 3"/>',
   check: '<path d="m5 12.500 4.500 4.500L19 7.500"/>',
 };
 

@@ -1,7 +1,7 @@
 // Everything the app remembers: songs, their sound and covers, playlists, listening history
 // and the background photo.
 const SONG_STORES = ['songs', 'sounds', 'covers', 'playlists'];
-// 'originals' holds the full version of songs that have been trimmed. 'listens' is one line per song per day.
+// 'originals' holds the untouched version of songs that have been trimmed or had their bass changed. 'listens' is one line per song per day.
 const ALL_STORES = [...SONG_STORES, 'settings', 'originals', 'listens'];
 
 const MESSAGES = {
@@ -54,8 +54,8 @@ class Store {
   }
 
   // ---------- songs ----------
-  addSong({ name, duration, audio, cover }) {
-    const song = { id: crypto.randomUUID(), name: clean(name), duration, addedAt: this.#now(), hasCover: !!cover };
+  addSong({ name, artist, duration, audio, cover }) {
+    const song = { id: crypto.randomUUID(), name: clean(name), artist: tidy(artist), duration, addedAt: this.#now(), hasCover: !!cover };
     return this.#write(SONG_STORES, get => {
       get('songs').put(song);
       get('sounds').put({ id: song.id, buffer: audio.buffer, type: audio.type });
@@ -68,7 +68,19 @@ class Store {
     return newestFirst(await this.#read('songs', s => s.getAll()), 'addedAt');
   }
 
-  renameSong(id, name) { return this.#change('songs', id, { name: clean(name) }); }
+  /** Leave `cover` out to keep the one it has. */
+  setDetails(id, { name, artist, cover }) {
+    return this.#write(['songs', 'covers'], async get => {
+      const song = await answer(get('songs').get(id));
+      if (!song) return;
+      const changed = { ...song, name: clean(name), artist: tidy(artist) };
+      if (cover) {
+        get('covers').put({ id, buffer: cover.buffer, type: cover.type });
+        Object.assign(changed, { hasCover: true, coverNumber: (song.coverNumber ?? 0) + 1 });    // so nothing keeps showing the old one
+      }
+      get('songs').put(changed);
+    });
+  }
 
   deleteSong(id) {
     return this.#write([...SONG_STORES, 'originals'], async get => {
@@ -91,23 +103,23 @@ class Store {
 
   setSpeed(id, speed) { return this.#change('songs', id, { speed }); }
 
-  /** The whole song, even if it has been trimmed. */
+  /** The whole song as it was imported, even if it has been edited. */
   async getFullAudio(id) {
     const full = await this.#read('originals', s => s.get(id));
     return full ? new Blob([full.buffer], { type: full.type }) : this.getAudio(id);
   }
 
-  /** `cut` is {buffer, type, duration, start, end}. null brings the whole song back. */
-  saveTrim(id, cut) {
+  /** `sound` is {buffer, type, duration} and `edits` says how it was made: {trim: {start, end}, bass}. null brings the original back. */
+  saveSound(id, sound, { trim, bass } = {}) {
     return this.#write(['songs', 'sounds', 'originals'], async get => {
       const song = await answer(get('songs').get(id));
       const full = await answer(get('originals').get(id));
-      if (!song || (!cut && !full)) return;
-      const { trim, fullDuration = song.duration, ...rest } = song;
-      if (cut) {
+      if (!song || (!sound && !full)) return;
+      const { trim: oldTrim, bass: oldBass, fullDuration = song.duration, ...rest } = song;
+      if (sound) {
         if (!full) get('originals').put(await answer(get('sounds').get(id)));
-        get('sounds').put({ id, buffer: cut.buffer, type: cut.type });
-        get('songs').put({ ...rest, duration: cut.duration, fullDuration, trim: { start: cut.start, end: cut.end } });
+        get('sounds').put({ id, buffer: sound.buffer, type: sound.type });
+        get('songs').put({ ...rest, duration: sound.duration, fullDuration, ...(trim && { trim }), ...(bass && { bass }) });
       } else {
         get('sounds').put(full);
         get('originals').delete(id);
@@ -215,8 +227,10 @@ const answer = request => new Promise((resolve, reject) => {
 
 const newestFirst = (items, key) => items.sort((a, b) => b[key] - a[key]);
 
+const tidy = text => String(text ?? '').trim();
+
 function clean(name) {
-  const text = String(name ?? '').trim();
+  const text = tidy(name);
   if (!text) throw new StoreError('no-name');
   return text;
 }

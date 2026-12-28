@@ -1,6 +1,6 @@
 import { ALL_FORMATS, BlobSource, Input } from '../vendor/mediabunny/mediabunny.min.mjs';
 import { extractSong } from '../js/extract.js';
-import { coverFrom } from '../js/cover.js';
+import { coverFrom, coverFromPhoto } from '../js/cover.js';
 import { equal, near, ok, rejects, test } from './harness.js';
 import { clipAudioCodec, makeClip, makeFakeVideo, makeWav } from './fixtures.js';
 
@@ -55,4 +55,17 @@ test('cover: a video frame becomes a square picture', async () => {
 
 test('cover: a sound file has no cover', async () => {
   equal(await coverFrom(makeWav()), null, 'cover');
+});
+
+test('cover: the middle of a photo becomes a square cover, and other files say no', async () => {
+  const canvas = Object.assign(document.createElement('canvas'), { width: 900, height: 300 }), pen = canvas.getContext('2d');
+  pen.fillStyle = '#f00'; pen.fillRect(0, 0, 900, 300);
+  pen.fillStyle = '#00f'; pen.fillRect(300, 0, 300, 300);
+  const cover = await coverFromPhoto(await new Promise(r => canvas.toBlob(r, 'image/png')));
+  const img = await createImageBitmap(new Blob([cover.buffer], { type: cover.type }));
+  equal([cover.type, img.width, img.height], ['image/jpeg', 512, 512], 'kind and size');
+  pen.drawImage(img, 0, 0);
+  const [red, , blue] = pen.getImageData(4, 4, 1, 1).data;
+  ok(blue > 200 && red < 60, `corner is red ${red}, blue ${blue}`);
+  await rejects(coverFromPhoto(new Blob(['nope'])), 'bad-photo', 'text file');
 });

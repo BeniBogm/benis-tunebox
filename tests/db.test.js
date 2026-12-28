@@ -40,9 +40,9 @@ test('db: names are tidied, and blank ones are refused', () => fresh(async store
   const song = await add(store, '  Night  ');
   equal(song.name, 'Night', 'trimmed name');
   await rejects((async () => add(store, '   '))(), 'no-name', 'blank song name');
-  await rejects((async () => store.renameSong(song.id, ' '))(), 'no-name', 'blank new name');
+  await rejects((async () => store.setDetails(song.id, { name: ' ' }))(), 'no-name', 'blank new name');
   await rejects((async () => store.createPlaylist(''))(), 'no-name', 'blank playlist name');
-  await store.renameSong(song.id, '<b>x</b> 🎧');
+  await store.setDetails(song.id, { name: '<b>x</b> 🎧' });
   equal((await store.listSongs()).map(s => s.name), ['<b>x</b> 🎧'], 'songs');
 }));
 
@@ -83,4 +83,18 @@ test('db: a full phone gives a clear message and leaves no half-saved song', () 
   };
   try { await rejects(add(store, 'Too big'), 'full', 'saving'); } finally { IDBObjectStore.prototype.put = real; }
   equal((await store.listSongs()).length, 0, 'songs');
+}));
+
+test('db: a song can get an artist and your own cover', () => fresh(async store => {
+  const picture = n => ({ buffer: new Uint8Array([n]).buffer, type: 'image/jpeg' });
+  const first = async id => [...new Uint8Array(await (await store.getCover(id)).arrayBuffer())][0];
+  const { id } = await store.addSong({ name: 'A', artist: ' Wham! ', duration: 5, audio: picture(1), cover: null });
+  equal((await store.listSongs())[0].artist, 'Wham!', 'artist from the import');
+  await store.setFavourite(id, true);
+  await store.setDetails(id, { name: ' B ', artist: 'X', cover: picture(7) });
+  let [song] = await store.listSongs();
+  equal([song.name, song.artist, song.hasCover, song.coverNumber, song.favourite, await first(id)], ['B', 'X', true, 1, true, 7], 'everything new');
+  await store.setDetails(id, { name: 'B', artist: '' });
+  [song] = await store.listSongs();
+  equal([song.artist, song.coverNumber, await first(id)], ['', 1, 7], 'artist taken away, cover kept');
 }));

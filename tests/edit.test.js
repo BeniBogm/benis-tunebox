@@ -38,24 +38,28 @@ test('edit: the sound wave shows where it is loud, and gives up on very long son
   equal(await soundWave(blobOf(song), 3600, 8), null, 'one hour');
 });
 
-test('edit: a trim can be changed and undone, and survives closing the app', async () => {
+test('edit: a trim and bass can be changed and undone, and survive closing the app', async () => {
   await wipe();
   const bytes = async blob => [...new Uint8Array(await blob.arrayBuffer())];
-  const cut = (n, start, end) => ({ buffer: new Uint8Array([n]).buffer, type: 'audio/mp4', duration: end - start, start, end });
+  const sound = (n, duration) => ({ buffer: new Uint8Array([n]).buffer, type: 'audio/mp4', duration });
   let store = await openStore(NAME);
   const { id } = await store.addSong({ name: 'A', duration: 60, audio: { buffer: new Uint8Array([1, 2, 3]).buffer, type: 'audio/mp4' }, cover: null });
   await store.setSpeed(id, 0.8);
   await store.setFavourite(id, true);
-  await store.saveTrim(id, cut(7, 10, 30));
-  await store.saveTrim(id, cut(8, 5, 15));      // trimming again must not lose the full song
+  await store.saveSound(id, sound(6, 60), { trim: false, bass: 4 });
+  const [onlyBass] = await store.listSongs();
+  equal([onlyBass.duration, onlyBass.fullDuration, onlyBass.trim, onlyBass.bass], [60, 60, undefined, 4], 'only more bass');
+  await store.saveSound(id, sound(7, 20), { trim: { start: 10, end: 30 }, bass: 0 });
+  equal((await store.listSongs())[0].bass, undefined, 'bass back to normal');
+  await store.saveSound(id, sound(8, 10), { trim: { start: 5, end: 15 }, bass: -2 });      // editing again must not lose the original
   store.close();
   store = await openStore(NAME);
   const [song] = await store.listSongs();
-  equal([song.duration, song.fullDuration, song.trim, song.speed, song.favourite], [10, 60, { start: 5, end: 15 }, 0.8, true], 'song');
+  equal([song.duration, song.fullDuration, song.trim, song.bass, song.speed, song.favourite], [10, 60, { start: 5, end: 15 }, -2, 0.8, true], 'song');
   equal([await bytes(await store.getAudio(id)), await bytes(await store.getFullAudio(id))], [[8], [1, 2, 3]], 'sounds');
-  await store.saveTrim(id, null);
+  await store.saveSound(id, null);
   const [back] = await store.listSongs();
-  equal([back.duration, back.trim, back.fullDuration, back.speed], [60, undefined, undefined, 0.8], 'after undoing');
+  equal([back.duration, back.trim, back.bass, back.fullDuration, back.speed], [60, undefined, undefined, undefined, 0.8], 'after undoing');
   equal(await bytes(await store.getAudio(id)), [1, 2, 3], 'whole sound is back');
   store.close();
   await wipe();

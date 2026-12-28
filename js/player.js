@@ -45,6 +45,7 @@ export class Player extends EventTarget {
   #turn = 0;          // goes up with every new request, so slow old ones can be dropped
   #failsInARow = 0;
   #edited = false;    // the sound was changed while paused: load it again before playing
+  #shown = '';        // what the lock screen says now
   #finished = false;  // played to the end, so the next play is a new start
   #pausedByYou = false;   // and not because another app took over the sound
   #silent = false;    // paused: the audio element holds silence instead of the song
@@ -91,13 +92,14 @@ export class Player extends EventTarget {
       speed: loaded ? this.#describe(this.#loadedId).speed ?? 1 : 1,
       shuffle: this.#shuffle,
       repeat: this.#repeat,
+      chosen: this.#queue?.chosen ?? [],
     };
   }
 
   playFrom(ids, startId) {
     this.#askPermission();
     this.#failsInARow = 0;
-    this.#queue = new Queue(ids, startId, { shuffle: this.#shuffle });
+    this.#queue = new Queue(ids, startId, { shuffle: this.#shuffle, chosen: this.#queue?.chosen });
     return this.#start();
   }
 
@@ -147,13 +149,28 @@ export class Player extends EventTarget {
     return this.#prepareNext();
   }
 
+  /** Plays this song when the current one is done, without changing any list. */
+  playNext(id) {
+    if (!this.#queue) return this.playFrom([id], id);
+    this.#queue.choose(id);
+    if (this.#finished && !this.state.playing) return this.next();      // the music had stopped, so its turn is now
+    this.#changed();
+    return this.#prepareNext();
+  }
+
+  dontPlayNext(id) {
+    this.#queue?.unchoose(id);
+    this.#changed();
+    return this.#prepareNext();
+  }
+
   /** Call when the list being played has changed. */
   listChanged(ids) {
     this.#queue?.update(ids);
     return this.#prepareNext();
   }
 
-  /** Call after a song was trimmed or got a new speed. */
+  /** Call after a song was edited. `newSound`: the sound itself is different now. */
   songEdited(id, { newSound }) {
     if (newSound && this.#ready?.id === id) {
       URL.revokeObjectURL(this.#takeReady().url);
@@ -354,12 +371,14 @@ export class Player extends EventTarget {
       this.#session.playbackState = 'none';
       return;
     }
-    const { name, artwork } = this.#describe(id);
-    const shown = this.#session.metadata;
-    if (shown?.title !== name || shown?.artwork?.[0]?.src !== artwork) {
+    const { name, artist, covers = [] } = this.#describe(id);
+    const show = JSON.stringify([name, artist, covers]);
+    if (!this.#session.metadata || this.#shown !== show) {
+      this.#shown = show;
+      // Several addresses for the same cover: iPhone goes on to the next one if it cannot open the first.
       this.#session.metadata = new MediaMetadata({
-        title: name, artist: 'Benis Tunebox',
-        artwork: artwork ? [{ src: artwork, sizes: '512x512', type: 'image/jpeg' }] : [],
+        title: name, artist: artist || 'Benis Tunebox',
+        artwork: covers.map(src => ({ src, sizes: '512x512', type: 'image/jpeg' })),
       });
     }
     this.#session.playbackState = playing ? 'playing' : 'paused';
