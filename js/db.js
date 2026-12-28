@@ -1,6 +1,8 @@
-// Everything the app remembers: songs, their sound and covers, playlists, and the background photo.
+// Everything the app remembers: songs, their sound and covers, playlists, listening history
+// and the background photo.
 const SONG_STORES = ['songs', 'sounds', 'covers', 'playlists'];
-const ALL_STORES = [...SONG_STORES, 'settings'];
+// 'originals' holds the full version of songs that have been trimmed. 'listens' is one line per song per day.
+const ALL_STORES = [...SONG_STORES, 'settings', 'originals', 'listens'];
 
 const MESSAGES = {
   'no-name': 'It needs a name first.',
@@ -31,7 +33,7 @@ class Store {
 
   open() {
     return new Promise((resolve, reject) => {
-      const request = indexedDB.open(this.#dbName, 2);
+      const request = indexedDB.open(this.#dbName, 3);
       request.onupgradeneeded = () => {      // only adds what is missing, so songs survive app updates
         const have = request.result.objectStoreNames;
         ALL_STORES.filter(s => !have.contains(s)).forEach(s => request.result.createObjectStore(s, { keyPath: 'id' }));
@@ -69,8 +71,8 @@ class Store {
   renameSong(id, name) { return this.#change('songs', id, { name: clean(name) }); }
 
   deleteSong(id) {
-    return this.#write(SONG_STORES, async get => {
-      ['songs', 'sounds', 'covers'].forEach(s => get(s).delete(id));
+    return this.#write([...SONG_STORES, 'originals'], async get => {
+      ['songs', 'sounds', 'covers', 'originals'].forEach(s => get(s).delete(id));
       for (const list of await answer(get('playlists').getAll())) {
         if (list.songIds.includes(id)) {
           get('playlists').put({ ...list, songIds: list.songIds.filter(s => s !== id) });
@@ -83,6 +85,35 @@ class Store {
     const sound = await this.#read('sounds', s => s.get(id));
     if (!sound) throw new StoreError('storage');
     return new Blob([sound.buffer], { type: sound.type });
+  }
+
+  setFavourite(id, favourite) { return this.#change('songs', id, { favourite }); }
+
+  setSpeed(id, speed) { return this.#change('songs', id, { speed }); }
+
+  /** The whole song, even if it has been trimmed. */
+  async getFullAudio(id) {
+    const full = await this.#read('originals', s => s.get(id));
+    return full ? new Blob([full.buffer], { type: full.type }) : this.getAudio(id);
+  }
+
+  /** `cut` is {buffer, type, duration, start, end}. null brings the whole song back. */
+  saveTrim(id, cut) {
+    return this.#write(['songs', 'sounds', 'originals'], async get => {
+      const song = await answer(get('songs').get(id));
+      const full = await answer(get('originals').get(id));
+      if (!song || (!cut && !full)) return;
+      const { trim, fullDuration = song.duration, ...rest } = song;
+      if (cut) {
+        if (!full) get('originals').put(await answer(get('sounds').get(id)));
+        get('sounds').put({ id, buffer: cut.buffer, type: cut.type });
+        get('songs').put({ ...rest, duration: cut.duration, fullDuration, trim: { start: cut.start, end: cut.end } });
+      } else {
+        get('sounds').put(full);
+        get('originals').delete(id);
+        get('songs').put({ ...rest, duration: fullDuration });
+      }
+    });
   }
 
   async getCover(id) {
@@ -114,6 +145,17 @@ class Store {
   }
 
   setPlaylistSongs(id, songIds) { return this.#change('playlists', id, { songIds: [...new Set(songIds)] }); }
+
+  // ---------- listening history ----------
+  addListening({ day, songId, seconds, plays }) {
+    const id = `${day}|${songId}`;
+    return this.#write(['listens'], async get => {
+      const old = await answer(get('listens').get(id)) ?? { id, day, songId, seconds: 0, plays: 0 };
+      get('listens').put({ ...old, seconds: old.seconds + seconds, plays: old.plays + plays });
+    });
+  }
+
+  listListening() { return this.#read('listens', s => s.getAll()); }
 
   // ---------- background photo ----------
   savePhoto({ buffer, type }) {

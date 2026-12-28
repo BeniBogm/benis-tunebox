@@ -32,6 +32,10 @@ const ICONS = {
   minus: '<circle cx="12" cy="12" r="8"/><path d="M8.500 12h7"/>',
   settings: '<path d="M4 8h8M18 8h2M4 16h2M12 16h8"/><circle cx="15" cy="8" r="2.500"/><circle cx="9" cy="16" r="2.500"/>',
   image: '<rect x="4" y="5" width="16" height="14" rx="2.500"/><circle cx="9" cy="10" r="1.500"/><path d="m5 17.500 4.500-4 3 2.500 3-3 4 3.500"/>',
+  heart: '<path d="M12 19.500s-7.500-4.400-7.500-9.700A4.200 4.200 0 0 1 12 7.400a4.200 4.200 0 0 1 7.500 2.400c0 5.300-7.500 9.700-7.500 9.700z"/>',
+  heartFull: '<path fill="currentColor" d="M12 19.500s-7.500-4.400-7.500-9.700A4.200 4.200 0 0 1 12 7.400a4.200 4.200 0 0 1 7.500 2.400c0 5.300-7.500 9.700-7.500 9.700z"/>',
+  scissors: '<circle cx="6.500" cy="7" r="2.500"/><circle cx="6.500" cy="17" r="2.500"/><path d="M8.700 8.300 19 16.500M8.700 15.700 19 7.500"/>',
+  stats: '<path d="M6 19v-6M12 19V5M18 19v-9"/>',
   bars: '<path d="M7 10v6M12 6v10M17 12v4"/>',
   check: '<path d="m5 12.500 4.500 4.500L19 7.500"/>',
 };
@@ -59,6 +63,12 @@ export function time(seconds) {
 }
 
 export const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+/** A row of choices where one is picked. `options` is [[value, text], ...]. */
+export function segmented(label, options, current, onPick, extra = '') {
+  return el('div', { class: `segmented ${extra}`, role: 'radiogroup', 'aria-label': label }, options.map(([value, text]) =>
+    el('button', { type: 'button', role: 'radio', 'aria-checked': String(value === current), onclick: () => { if (value !== current) onPick(value); } }, text)));
+}
 
 // ---------- sheets that slide up from the bottom ----------
 export function openSheet(label, content, { dismissable = true } = {}) {

@@ -6,7 +6,7 @@ class FakeAudio extends EventTarget {
   paused = true; currentTime = 0; duration = 30; #src = '';
   constructor(log) { super(); this.log = log; }
   get src() { return this.#src; }
-  set src(url) { this.#src = url; this.currentTime = 0; this.paused = true; if (url.startsWith('blob:')) this.log.push('src'); }
+  set src(url) { this.#src = url; this.currentTime = 0; this.playbackRate = this.defaultPlaybackRate ?? 1; this.paused = true; if (url.startsWith('blob:')) this.log.push('src'); }
   play() { this.paused = false; this.dispatchEvent(new Event('play')); return Promise.resolve(); }
   pause() { if (!this.paused) { this.paused = true; this.dispatchEvent(new Event('pause')); } }
   removeAttribute() { this.#src = ''; }
@@ -15,13 +15,13 @@ class FakeAudio extends EventTarget {
 }
 const settle = () => new Promise(r => setTimeout(r, 20));
 
-function setUp({ broken = [] } = {}) {
+function setUp({ broken = [], speeds = {} } = {}) {
   const log = [], problems = [], handlers = {};
   const audio = new FakeAudio(log);
   const session = { metadata: null, setActionHandler: (name, fn) => { handlers[name] = fn; }, setPositionState() {} };
   const player = new Player(audio, {
     loadAudio: async id => { log.push('load ' + id); if (broken.includes(id)) throw new Error('gone'); return new Blob([id]); },
-    describe: id => ({ name: 'Song ' + id, artwork: null }),
+    describe: id => ({ name: 'Song ' + id, artwork: null, speed: speeds[id] }),
     session,
   });
   player.addEventListener('problem', e => problems.push(e.detail.id));
@@ -128,4 +128,57 @@ test('player: moving songs in the playing list changes what comes next', async (
   log.length = 0;
   audio.finish();
   equal([log[0], player.state.id], ['src', 'c'], 'after a');
+});
+
+test('player: every song plays at its own speed', async () => {
+  const speeds = { a: 0.8 };
+  const { player, audio } = setUp({ speeds });
+  await player.playFrom(ABC, 'a'); await settle();
+  equal([audio.playbackRate, audio.preservesPitch, player.state.speed], [0.8, false, 0.8], 'slowed song');
+  audio.finish();
+  equal(audio.playbackRate, 1, 'next song');
+  speeds.b = 1.25;
+  player.songEdited('b', { newSound: false });
+  equal([audio.playbackRate, player.state.playing], [1.25, true], 'changed while playing');
+});
+
+test('player: a trimmed song is loaded again, right away or on the next play', async () => {
+  const { player, log } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  log.length = 0;
+  await player.songEdited('a', { newSound: true }); await settle();
+  equal([log.slice(0, 2), player.state.playing], [['load a', 'src'], true], 'while playing');
+  player.pause();
+  log.length = 0;
+  await player.songEdited('a', { newSound: true });
+  equal([log, player.state.playing], [[], false], 'while paused it stays paused');
+  await player.toggle(); await settle();
+  equal([log.slice(0, 2), player.state.playing], [['load a', 'src'], true], 'on the next play');
+});
+
+test('player: a song that was trimmed while waiting its turn is loaded fresh', async () => {
+  const { player, audio, log } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  log.length = 0;
+  await player.songEdited('b', { newSound: true }); await settle();
+  equal(log, ['load b'], 'loaded again');
+  audio.finish();
+  equal(log[1], 'src', 'and ready when a ends');
+});
+
+test('player: says when a song starts, also when it repeats or restarts', async () => {
+  const { player, audio } = setUp();
+  const starts = [];
+  player.addEventListener('start', e => starts.push(e.detail.id));
+  player.setRepeat('one');
+  await player.playFrom(['a', 'b'], 'a'); await settle();
+  audio.finish();
+  player.pause(); player.toggle();
+  equal(starts, ['a', 'a'], 'repeat counts, pause does not');
+  audio.currentTime = 9; player.previous();
+  equal(starts.length, 3, 'going back to the start counts');
+  player.setRepeat('off');
+  await player.next(); await settle();
+  audio.finish(); player.toggle();
+  equal(starts, ['a', 'a', 'a', 'b', 'b'], 'playing again after the end counts');
 });

@@ -10,16 +10,16 @@ export async function clipAudioCodec() {
   return (await canEncodeAudio('aac', { numberOfChannels: 2, sampleRate: RATE, bitrate: 128000 })) ? 'aac' : 'opus';
 }
 
-function beep(seconds, hz) {
+function beep(seconds, hz, [from, to] = [0, Infinity]) {
   const buffer = new AudioBuffer({ length: RATE * seconds, numberOfChannels: 2, sampleRate: RATE });
   for (let c = 0; c < 2; c++) {
     const data = buffer.getChannelData(c);
-    for (let i = 0; i < data.length; i++) data[i] = 0.2 * Math.sin((2 * Math.PI * hz * i) / RATE);
+    for (let i = 0; i < data.length; i++) if (i / RATE >= from && i / RATE < to) data[i] = 0.5 * Math.sin((2 * Math.PI * hz * i) / RATE);
   }
   return buffer;
 }
 
-export async function makeClip({ seconds = 3, soundTracks = 1, name = 'clip.mp4', hz = 440 } = {}) {
+export async function makeClip({ seconds = 3, soundTracks = 1, name = 'clip.mp4', hz = 440, loud } = {}) {
   const canvas = Object.assign(document.createElement('canvas'), { width: 360, height: 640 });
   const ctx = canvas.getContext('2d');
   const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
@@ -42,7 +42,7 @@ export async function makeClip({ seconds = 3, soundTracks = 1, name = 'clip.mp4'
     ctx.fillStyle = '#fff'; ctx.font = 'bold 90px sans-serif'; ctx.fillText(String(i), 120, 340);
     await video.add(i / 10, 0.1);
   }
-  for (const [i, s] of sounds.entries()) await s.add(beep(seconds, hz * (i + 1)));
+  for (const [i, s] of sounds.entries()) await s.add(beep(seconds, hz * (i + 1), loud));
   await output.finalize();
   return new File([output.target.buffer], name, { type: 'video/mp4' });
 }

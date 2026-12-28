@@ -1,8 +1,12 @@
 import { COLOURS, applyBackground, preparePhoto, readChoice, saveChoice } from './background.js';
 import { coverFrom } from './cover.js';
 import { openStore } from './db.js';
+import { openEditor } from './editor.js';
 import { extractSong } from './extract.js';
 import { Player } from './player.js';
+import { statsScreen } from './stats-screen.js';
+import { Tally, addUp, byPlays } from './stats.js';
+import { trimSound } from './trim.js';
 import { askText, askYes, chooseFrom, count, el, icon, makeSortable, openSheet, setIcon, time, toast } from './ui.js';
 
 const $ = id => document.getElementById(id);
@@ -10,6 +14,8 @@ const view = $('view');
 
 const state = {
   songs: [], playlists: [],
+  listens: [],        // listening history: {day, songId, seconds, plays}
+  stats: { period: 'week', by: 'time' },
   tab: 'songs',
   listId: null,       // the playlist that is open, if any
   ordering: false,    // is the open playlist being put in order?
@@ -19,9 +25,20 @@ const state = {
 let store, player;
 
 const songById = id => state.songs.find(s => s.id === id);
-const listById = id => state.playlists.find(p => p.id === id);
+const listById = id => autoLists().find(p => p.id === id) ?? state.playlists.find(p => p.id === id);
+const playTime = song => song.duration / (song.speed ?? 1);
 const songsIn = list => list.songIds.map(songById).filter(Boolean);
 const idsOf = source => source === 'songs' ? state.songs.map(s => s.id) : listById(source)?.songIds;
+
+// Two playlists that fill themselves.
+const MOST_PLAYED = 'auto:most';
+function autoLists() {
+  const played = addUp(state.listens).songs.filter(s => s.plays && songById(s.id)).sort(byPlays).slice(0, 25);
+  return [
+    { id: 'auto:favourites', auto: 'heartFull', name: 'Favourites', songIds: state.songs.filter(s => s.favourite).map(s => s.id) },
+    { id: MOST_PLAYED, auto: 'stats', name: 'Most played', songIds: played.map(s => s.id) },
+  ];
+}
 
 // Runs something the user asked for, and says so in plain words if it fails.
 const attempt = fn => async (...args) => {
@@ -61,6 +78,7 @@ function tile(id, extra = '') {
   return node;
 }
 function listTile(list, extra = '') {
+  if (list.auto) return el('div', { class: `tile auto ${extra}` }, icon(list.auto));
   const ids = songsIn(list).map(s => s.id);
   if (ids.length < 4) return tile(ids[0] ?? list.id, extra);
   return el('div', { class: `tile four ${extra}` }, ids.slice(0, 4).map(id => tile(id)));
@@ -68,12 +86,14 @@ function listTile(list, extra = '') {
 
 // ---------- data ----------
 async function refresh() {
-  [state.songs, state.playlists] = await Promise.all([store.listSongs(), store.listPlaylists()]);
+  await tally.flush();
+  [state.songs, state.playlists, state.listens] = await Promise.all([store.listSongs(), store.listPlaylists(), store.listListening()]);
   if (state.listId && !listById(state.listId)) { state.listId = null; state.ordering = false; }
   render();
   followSource();
 }
 function followSource() {
+  if (state.source === MOST_PLAYED) return;      // its order changes as you listen, which would mix up what comes next
   const ids = state.source && idsOf(state.source);
   if (ids) player.listChanged(ids);
 }
@@ -83,10 +103,11 @@ function play(source, startId) {
 }
 
 // ---------- screens ----------
-const TITLES = { songs: 'Songs', playlists: 'Playlists', settings: 'Settings' };
+const TITLES = { songs: 'Songs', playlists: 'Playlists', stats: 'Stats', settings: 'Settings' };
 const SEARCH_FROM = 9;      // fewer songs than this fit on one screen, so a search box would only be in the way
 
 function go(tab) {
+  tally.flush();
   state.tab = tab;
   state.listId = null;
   state.ordering = false;
@@ -106,7 +127,7 @@ function render() {
     if (state.tab === tab) $('tab-' + tab).setAttribute('aria-current', 'page');
     else $('tab-' + tab).removeAttribute('aria-current');
   }
-  const content = list ? playlistScreen(list) : { songs: songsScreen, playlists: playlistsScreen, settings: settingsScreen }[state.tab]();
+  const content = list ? playlistScreen(list) : { songs: songsScreen, playlists: playlistsScreen, stats: showStats, settings: settingsScreen }[state.tab]();
   view.replaceChildren(...content.filter(Boolean));
   view.scrollTop = keepScroll;
   showPlaying();
@@ -115,9 +136,10 @@ function render() {
 function headerActions(list) {
   const button = (name, label, onclick) => el('button', { class: 'icon strong', 'aria-label': label, onclick }, icon(name));
   if (list && state.ordering) return [el('button', { class: 'text-button', onclick: () => { state.ordering = false; render(); } }, 'Done')];
+  if (list?.auto) return [];
   if (list) return [button('dots', `More for ${list.name}`, () => listMenu(list))];
   if (state.tab === 'songs' && state.songs.length) return [button('plus', 'Import videos', () => $('picker').click())];
-  if (state.tab === 'playlists' && state.playlists.length) return [button('plus', 'New playlist', newPlaylist)];
+  if (state.tab === 'playlists' && (state.playlists.length || state.songs.length)) return [button('plus', 'New playlist', newPlaylist)];
   return [];
 }
 
@@ -144,8 +166,8 @@ function songsScreen() {
 }
 
 function playlistsScreen() {
-  if (!state.playlists.length) return [empty('No playlists yet', 'Group your songs any way you like.', 'New playlist', newPlaylist)];
-  return [el('ul', { class: 'grid' }, state.playlists.map(list => el('li', {},
+  if (!state.playlists.length && !state.songs.length) return [empty('No playlists yet', 'Group your songs any way you like.', 'New playlist', newPlaylist)];
+  return [el('ul', { class: 'grid' }, [...autoLists(), ...state.playlists].map(list => el('li', {},
     el('button', { class: 'album', onclick: () => { state.listId = list.id; render(); } },
       listTile(list, 'fill'),
       el('span', { class: 'row-name' }, list.name),
@@ -154,6 +176,10 @@ function playlistsScreen() {
 
 function playlistScreen(list) {
   const songs = songsIn(list);
+  if (!songs.length && list.auto) {
+    return [el('div', { class: 'empty' }, icon(list.auto === 'stats' ? 'stats' : 'heart'), el('h2', {}, 'Nothing in here yet'),
+      el('p', { class: 'soft' }, list.id === MOST_PLAYED ? 'The songs you play the most show up here by themselves.' : 'Tap the heart on a song you like and it shows up here.'))];
+  }
   if (!songs.length) return [empty('Nothing in here yet', 'Pick some of your songs.', 'Add songs', () => pickSongs(list))];
   const rows = el('ul', { class: 'rows' }, songs.map(s => (state.ordering ? orderRow(s) : songRow(s, list.id))));
   if (state.ordering) {
@@ -164,7 +190,7 @@ function playlistScreen(list) {
     }));
     return [el('p', { class: 'soft hint' }, 'Drag the songs into the order you want.'), rows];
   }
-  const total = songs.reduce((t, s) => t + s.duration, 0);
+  const total = songs.reduce((t, s) => t + playTime(s), 0);
   const start = shuffle => {
     player.setShuffle(shuffle);
     play(list.id, list.songIds[shuffle ? Math.floor(Math.random() * list.songIds.length) : 0]);
@@ -177,7 +203,7 @@ function playlistScreen(list) {
         el('button', { class: 'button accent', onclick: () => start(false) }, icon('play'), 'Play'),
         el('button', { class: 'button', onclick: () => start(true) }, icon('shuffle'), 'Shuffle'))),
     rows,
-    el('button', { class: 'text-button wide', onclick: () => pickSongs(list) }, icon('plus'), 'Add songs'),
+    !list.auto && el('button', { class: 'text-button wide', onclick: () => pickSongs(list) }, icon('plus'), 'Add songs'),
   ];
 }
 
@@ -185,7 +211,7 @@ function songRow(song, source) {
   return el('li', { class: 'row', 'data-id': song.id },
     el('button', { class: 'row-main', onclick: () => play(source, song.id) },
       tile(song.id), el('span', { class: 'row-name' }, song.name),
-      el('span', { class: 'playing-mark' }, icon('bars')), el('span', { class: 'small soft' }, time(song.duration))),
+      el('span', { class: 'playing-mark' }, icon('bars')), el('span', { class: 'small soft' }, time(playTime(song)))),
     el('button', { class: 'icon', 'aria-label': `More for ${song.name}`, onclick: () => songMenu(song, source) }, icon('dots')));
 }
 
@@ -206,6 +232,13 @@ function installCard() {
   return el('div', { class: 'card' }, el('h2', {}, 'Put this on your Home Screen first'),
     el('p', {}, 'Tap Share, then “Add to Home Screen”, and open it from there. Songs you import in Safari will not be in the Home Screen app.'));
 }
+
+// ---------- stats ----------
+const showStats = () => statsScreen({
+  listens: state.listens, songById, tile, choice: state.stats,
+  onChoice: changes => { Object.assign(state.stats, changes); render(); },
+  onPlay: id => play('songs', id),
+});
 
 // ---------- settings ----------
 const background = { choice: readChoice(), photoUrl: null };
@@ -270,13 +303,17 @@ const usePhoto = attempt(async file => {
 
 // ---------- menus ----------
 const songMenu = attempt(async (song, source) => {
-  const inList = source !== 'songs' && listById(source);
+  const inList = source !== 'songs' && !listById(source)?.auto && listById(source);
   const choice = await chooseFrom(song.name, [
+    { icon: 'scissors', label: 'Edit: trim and speed', value: 'edit' },
+    { icon: song.favourite ? 'heartFull' : 'heart', label: song.favourite ? 'Remove from favourites' : 'Add to favourites', value: 'favourite' },
     { icon: 'list', label: 'Add to playlist', value: 'add' },
     { icon: 'pencil', label: 'Rename', value: 'rename' },
     inList && { icon: 'minus', label: `Remove from ${inList.name}`, value: 'remove' },
     { icon: 'trash', label: 'Delete song', value: 'delete', danger: true },
   ]);
+  if (choice === 'edit') await editSong(song);
+  if (choice === 'favourite') await toggleFavourite(song);
   if (choice === 'add') await addToPlaylist(song);
   if (choice === 'rename') {
     const name = await askText({ title: 'Rename song', value: song.name, placeholder: 'Song name', action: 'Save' });
@@ -294,6 +331,30 @@ const songMenu = attempt(async (song, source) => {
     await refresh();
     if (url) URL.revokeObjectURL(url);
   }
+});
+
+const toggleFavourite = attempt(async song => {
+  await store.setFavourite(song.id, !song.favourite);
+  await refresh();
+});
+
+const editSong = attempt(async song => {
+  const sound = await store.getFullAudio(song.id);
+  const total = song.fullDuration ?? song.duration;
+  const old = { start: song.trim?.start ?? 0, end: song.trim?.end ?? total, speed: song.speed ?? 1 };
+  const saved = await openEditor({
+    name: song.name, sound, total, ...old,
+    onPreview: () => player.pause(),
+    onSave: async now => {
+      const whole = now.start < 0.05 && now.end > total - 0.05;
+      const newSound = Math.abs(now.start - old.start) > 0.01 || Math.abs(now.end - old.end) > 0.01;
+      if (newSound) await store.saveTrim(song.id, whole ? null : { ...await trimSound(sound, now.start, now.end), start: now.start, end: now.end });
+      if (now.speed !== old.speed) await store.setSpeed(song.id, now.speed);
+      await refresh();
+      player.songEdited(song.id, { newSound });
+    },
+  });
+  if (saved) toast('Saved');
 });
 
 const listMenu = attempt(async list => {
@@ -432,6 +493,9 @@ function buildFullPlayer() {
     menu: el('button', { class: 'icon', 'aria-label': 'More for this song', onclick: () => { const s = songById(player.state.id); if (s) songMenu(s, 'songs'); } }, icon('dots')),
     cover: el('div', { class: 'full-cover' }),
     name: el('h2', { class: 'full-name' }),
+    edit: el('button', { class: 'icon', 'aria-label': 'Edit: trim and speed', onclick: () => { const s = songById(player.state.id); if (s) editSong(s); } }, icon('scissors')),
+    heart: el('button', { class: 'icon', onclick: () => { const s = songById(player.state.id); if (s) toggleFavourite(s); } }),
+    speed: el('span', {}),
     bar: el('input', { class: 'bar', type: 'range', min: 0, max: 1, step: 'any', value: 0, 'aria-label': 'Position in song' }),
     now: el('span', {}, '0:00'), left: el('span', {}, '0:00'),
     shuffle: el('button', { class: 'icon', onclick: () => player.setShuffle(!player.state.shuffle) }),
@@ -443,8 +507,8 @@ function buildFullPlayer() {
   p.bar.addEventListener('input', () => { scrubbing = true; showTime(); });
   p.bar.addEventListener('change', () => { player.seek(Number(p.bar.value)); scrubbing = false; });
   p.dialog = el('dialog', { class: 'full', 'aria-label': 'Player', tabindex: -1 },
-    el('div', { class: 'full-top' }, p.close, p.menu), p.cover, p.name,
-    el('div', { class: 'bar-area' }, p.bar, el('div', { class: 'times' }, p.now, p.left)),
+    el('div', { class: 'full-top' }, p.close, p.menu), p.cover, el('div', { class: 'name-row' }, p.name, p.edit, p.heart),
+    el('div', { class: 'bar-area' }, p.bar, el('div', { class: 'times' }, p.now, p.speed, p.left)),
     el('div', { class: 'controls' }, p.shuffle, p.previous, p.play, p.next, p.repeat));
   document.body.append(p.dialog);
   return p;
@@ -452,7 +516,7 @@ function buildFullPlayer() {
 
 let shownId = null, shownName = null;
 function showPlaying() {
-  const { id, playing, shuffle, repeat } = player.state;
+  const { id, playing, shuffle, repeat, speed } = player.state;
   const song = id && songById(id);
   $('mini').hidden = !song;
   if (!song && full.dialog.open) full.dialog.close();
@@ -469,6 +533,9 @@ function showPlaying() {
 
   setIcon($('mini-play'), playing ? 'pause' : 'play', playing ? 'Pause' : 'Play');
   setIcon(full.play, playing ? 'pause' : 'play', playing ? 'Pause' : 'Play');
+  setIcon(full.heart, song?.favourite ? 'heartFull' : 'heart', song?.favourite ? 'Remove from favourites' : 'Add to favourites');
+  full.heart.classList.toggle('on', !!song?.favourite);
+  full.speed.textContent = speed === 1 ? '' : `${speed}×`;
   setIcon(full.shuffle, 'shuffle', 'Shuffle');
   full.shuffle.setAttribute('aria-pressed', String(shuffle));
   setIcon(full.repeat, repeat === 'one' ? 'repeat1' : 'repeat', { off: 'Repeat is off', all: 'Repeating all', one: 'Repeating this song' }[repeat]);
@@ -481,16 +548,16 @@ function showPlaying() {
 }
 
 function showTime() {
-  const { position, duration } = player.state;
+  const { position, duration, speed } = player.state;
   if (!scrubbing) {
     full.bar.max = duration || 1;
     full.bar.value = position;
   }
   const at = Number(full.bar.value), part = duration ? at / duration : 0;
   full.bar.style.setProperty('--part', `${part * 100}%`);
-  full.bar.setAttribute('aria-valuetext', `${time(at)} of ${time(duration)}`);
-  full.now.textContent = time(at);
-  full.left.textContent = time(duration);
+  full.bar.setAttribute('aria-valuetext', `${time(at / speed)} of ${time(duration / speed)}`);
+  full.now.textContent = time(at / speed);
+  full.left.textContent = time(duration / speed);
   $('mini-bar').style.transform = `scaleX(${part})`;
 }
 
@@ -525,6 +592,11 @@ function mainColour(px) {
 }
 
 // ---------- start ----------
+const tally = new Tally(async heard => {
+  state.listens.push(heard);
+  try { await store.addListening(heard); } catch (e) { console.warn('Listening time was not saved', e); }
+});
+
 async function start() {
   $('back').append(icon('left'));
   $('mini-next').append(icon('next'));
@@ -532,6 +604,7 @@ async function start() {
   setIcon(full.next, 'next', 'Next song');
   $('tab-songs').append(icon('note'), 'Songs');
   $('tab-playlists').append(icon('list'), 'Playlists');
+  $('tab-stats').append(icon('stats'), 'Stats');
   $('tab-settings').append(icon('settings'), 'Settings');
 
   store = await openStore();
@@ -543,10 +616,13 @@ async function start() {
   player = new Player($('audio'), {
     // The cover is fetched together with the sound, so the lock screen has it straight away.
     loadAudio: async id => (await Promise.all([store.getAudio(id), coverUrl(id)]))[0],
-    describe: id => ({ name: songById(id)?.name ?? '', artwork: coverUrls.get(id)?.url ?? null }),
+    describe: id => ({ name: songById(id)?.name ?? '', artwork: coverUrls.get(id)?.url ?? null, speed: songById(id)?.speed }),
   });
-  player.addEventListener('change', showPlaying);
-  player.addEventListener('time', showTime);
+  player.addEventListener('start', e => { const song = songById(e.detail.id); if (song) tally.start(song.id, playTime(song)); });
+  player.addEventListener('change', () => { showPlaying(); if (!player.state.playing) tally.flush(); });
+  player.addEventListener('time', () => { tally.tick(player.state.position, player.state.speed); showTime(); });
+  document.addEventListener('visibilitychange', () => tally.flush());
+  window.addEventListener('pagehide', () => tally.flush());
   player.addEventListener('problem', e => toast(`“${songById(e.detail.id)?.name ?? 'A song'}” would not play, so it was skipped.`));
 
   $('back').onclick = () => { state.listId = null; render(); };

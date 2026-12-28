@@ -1,10 +1,11 @@
 // Keeps a copy of the app on the phone so it opens without internet.
 // Change VERSION whenever any app file changes. Songs are stored elsewhere and are never touched here.
-const VERSION = '95179b1550';
+const VERSION = '892212e390';
 const CACHE = `benis-tunebox-${VERSION}`;
 const FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
-  'js/app.js', 'js/background.js', 'js/cover.js', 'js/db.js', 'js/extract.js', 'js/player.js', 'js/queue.js', 'js/ui.js',
+  'js/app.js', 'js/background.js', 'js/cover.js', 'js/db.js', 'js/editor.js', 'js/extract.js', 'js/player.js', 'js/queue.js',
+  'js/stats-screen.js', 'js/stats.js', 'js/trim.js', 'js/ui.js',
   'vendor/mediabunny/mediabunny.min.mjs',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];

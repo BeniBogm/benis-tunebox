@@ -66,7 +66,7 @@ async function copySound(input) {
 }
 
 // Asks the phone itself. If it says nothing within 4 s, assume it is fine and measure the length another way.
-function tryPlaying(blob) {
+export function tryPlaying(blob) {
   const url = URL.createObjectURL(blob);
   const audio = new Audio();
   audio.preload = 'metadata';

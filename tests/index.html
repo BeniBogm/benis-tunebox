@@ -6,7 +6,7 @@
 <script type="module">
   import { run } from './harness.js';
   // ?only=import runs just the tests whose name contains "import"
-  const files = ['import', 'db', 'queue', 'player', 'background'];
+  const files = ['import', 'db', 'queue', 'player', 'background', 'edit', 'stats'];
   const broken = [];
   for (const f of files) {
     try { await import(`./${f}.test.js`); } catch (e) { broken.push(`${f}.test.js could not load -> ${e.message}`); }
