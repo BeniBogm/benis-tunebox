@@ -40,13 +40,16 @@ function setUp({ broken = [], speeds = {} } = {}) {
   };
   // On the lock screen, iPhone puts the app to sleep about 10 seconds after its sound stops. Then buttons do nothing.
   const press = button => { if (!audio.paused) return handlers[button](); };
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const look = hidden => { page.hidden = hidden; page.dispatchEvent(new Event('visibilitychange')); };
+  const leave = () => look(true), comeBack = () => look(false);
   const player = new Player(audio, {
     loadAudio: async id => { log.push('load ' + id); if (broken.includes(id)) throw new Error('gone'); return new Blob([id]); },
     describe: id => ({ name: 'Song ' + id, artwork: null, speed: speeds[id] }),
-    session,
+    session, page,
   });
   player.addEventListener('problem', e => problems.push(e.detail.id));
-  return { log, problems, handlers, press, audio, session, player };
+  return { log, problems, handlers, press, leave, comeBack, audio, session, player };
 }
 const ABC = ['a', 'b', 'c'];
 
@@ -213,6 +216,7 @@ test('player: play on the lock screen still works after a long pause there', asy
   await press('pause'); await settle();
   equal([player.state.playing, player.state.position, player.state.duration], [false, 12, 30], 'the app shows it as paused');
   equal([session.playbackState, session.shown.position, session.shown.duration], ['paused', 12, 30], 'and so does the lock screen');
+  ok(session.shown.playbackRate < 0.01, 'where the time stands still');
   equal([audio.paused, audio.loop, audio.src.startsWith('blob:')], [false, true, true], 'while silence keeps the app awake');
   audio.currentTime = 1.5;                     // the silence runs
   equal(player.state.position, 12, 'the song stays where it was');
@@ -221,6 +225,7 @@ test('player: play on the lock screen still works after a long pause there', asy
   equal([log, audio.loop, player.state.position, player.state.playing], [['src'], false, 12, true], 'the song is back');
   await settle();
   equal([audio.currentTime, player.state.position, audio.playbackRate, session.playbackState], [12, 12, 0.8, 'playing'], 'and goes on');
+  equal(session.shown.playbackRate, 0.8, 'the time runs again');
   equal(starts, ['a'], 'without counting as a new start');
 });
 
@@ -287,6 +292,50 @@ test('player: a pause inside the app is a real pause', async () => {
   equal([audio.paused, log], [true, []], 'paused');
   player.toggle();
   equal([player.state.playing, log], [true, []], 'playing again');
+});
+
+test('player: play on the lock screen works after a pause inside the app', async () => {
+  const { player, audio, press, leave, comeBack, session, log } = setUp();
+  await player.playFrom(ABC, 'a'); await settle();
+  audio.currentTime = 12;
+  player.toggle();
+  equal(audio.paused, true, 'no silence while the app is open');
+  leave(); await settle();
+  equal([audio.paused, audio.loop, player.state.playing, player.state.position], [false, true, false, 12], 'silence once you leave');
+  equal([session.playbackState, session.shown.position, session.shown.playbackRate < 0.01], ['paused', 12, true], 'lock screen');
+  await press('pause');                       // it can look like it is playing, so you may press this first
+  equal([player.state.playing, player.state.position], [false, 12], 'pause does not start it');
+  log.length = 0;
+  await press('play'); await settle();
+  equal([log, audio.currentTime, audio.loop, player.state.playing], [['src'], 12, false, true], 'play does');
+  comeBack(); player.toggle(); leave(); comeBack(); player.toggle(); await settle();
+  equal([audio.currentTime, player.state.playing], [12, true], 'and so does play in the app');
+});
+
+test('player: leaving the app only starts silence if you paused it yourself, not long ago', async () => {
+  const realNow = Date.now;
+  try {
+    const { player, audio, leave, comeBack, log } = setUp();
+    leave(); comeBack();
+    await player.playFrom(ABC, 'a'); await settle();
+    log.length = 0;
+    leave(); comeBack();
+    equal([log, player.state.playing], [[], true], 'a playing song is left alone');
+    leave(); audio.pause(); comeBack(); leave();        // another music app started, which pauses ours
+    equal([log, audio.paused], [[], true], 'does not take the sound back from another app');
+    comeBack(); player.toggle(); player.toggle();
+    audio.dispatchEvent(new Event('playing'));           // arrives late when you tap fast
+    leave();
+    equal(audio.paused, false, 'silence');
+    audio.pause(); comeBack(); leave();                  // another app started during the silence
+    equal(audio.paused, true, 'does not take it back then either');
+    await audio.play();                                  // a phone call ended: the phone goes on by itself
+    comeBack(); audio.pause(); leave();
+    equal(audio.paused, false, 'but after a phone call it goes on');
+    comeBack(); player.toggle(); await settle(); player.toggle();
+    Date.now = () => realNow() + 31 * 60_000; leave();
+    equal(audio.paused, true, 'paused half an hour ago');
+  } finally { Date.now = realNow; }
 });
 
 test('player: a song that is trimmed or deleted during a long pause is handled', async () => {

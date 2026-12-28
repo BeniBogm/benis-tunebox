@@ -5,7 +5,7 @@ import { Queue } from './queue.js';
 const SILENCE = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
 
 // iPhone puts the app to sleep about 10 seconds after its sound stops, and then play on the lock screen does nothing.
-// So a pause made there plays silence instead. Not forever, to save battery.
+// So while a song is paused and you are not in the app, it plays silence instead. Not forever, to save battery.
 const STAY_AWAKE = 30 * 60_000;
 
 let quietUrl = null;
@@ -45,11 +45,12 @@ export class Player extends EventTarget {
   #failsInARow = 0;
   #edited = false;    // the sound was changed while paused: load it again before playing
   #finished = false;  // played to the end, so the next play is a new start
-  #silent = false;    // paused on the lock screen: the audio element holds silence instead of the song
+  #pausedByYou = false;   // and not because another app took over the sound
+  #silent = false;    // paused: the audio element holds silence instead of the song
   #silentUntil = 0;
-  #parked = null;     // {position, duration} of the song, from such a pause until the song is loaded again
+  #parked = null;     // {position, duration} of the song, from the silence until the song is loaded again
 
-  constructor(audio, { loadAudio, describe, session = navigator.mediaSession }) {
+  constructor(audio, { loadAudio, describe, session = navigator.mediaSession, page = document }) {
     super();
     this.#audio = audio;
     this.#load = loadAudio;
@@ -60,10 +61,16 @@ export class Player extends EventTarget {
     audio.addEventListener('playing', () => {
       this.#connectLockScreen();    // iPhone ignores these until there is sound
       if (!this.#loadedId) return;
+      if (!audio.paused) this.#pausedByYou = this.#silent;     // silence can also go on by itself, like after a phone call
       this.#failsInARow = 0;
       if (audio.playbackRate !== this.state.speed) setSpeed(audio, this.state.speed);   // in case the phone reset it
     });
     audio.addEventListener('loadedmetadata', () => this.#unpark());
+    // Silence that stops while you are away was stopped by another app. Do not take the sound back from it later.
+    audio.addEventListener('pause', () => { if (this.#silent && page.hidden && audio.paused) this.#pausedByYou = false; });
+    page.addEventListener('visibilitychange', () => {
+      if (page.hidden && this.#pausedByYou && this.#loadedId && Date.now() < this.#silentUntil) this.#stayAwake();
+    });
     for (const e of ['play', 'pause', 'durationchange', 'seeked']) audio.addEventListener(e, () => { if (!this.#silent) this.#changed(); });
     audio.addEventListener('timeupdate', () => {
       if (!this.#silent) this.dispatchEvent(new Event('time'));
@@ -96,6 +103,7 @@ export class Player extends EventTarget {
   toggle() {
     if (!this.#loadedId) return;
     if (!this.state.playing) return this.#resume();
+    this.#youPaused();
     this.#audio.pause();
   }
 
@@ -222,17 +230,28 @@ export class Player extends EventTarget {
     setSpeed(this.#audio, this.state.speed);
   }
 
-  // ---------- pausing on the lock screen ----------
-  /** Swaps the song for silence, so iPhone keeps the app awake and play still works later. */
-  #park() {
-    if (!this.state.playing) return;
-    const { position, duration } = this.state;
-    this.#parked = { position, duration };
-    this.#silent = true;
+  // ---------- staying awake while paused ----------
+  #youPaused() {
+    this.#pausedByYou = true;
     this.#silentUntil = Date.now() + STAY_AWAKE;
-    this.#audio.loop = true;
-    this.#audio.src = quiet();
-    this.#play();
+  }
+
+  #pausedOnLockScreen() {
+    if (!this.state.playing) return;
+    this.#youPaused();
+    this.#stayAwake();
+  }
+
+  /** Swaps the song for silence, so iPhone keeps the app awake and play still works later. */
+  #stayAwake() {
+    if (!this.#silent) {
+      const { position, duration } = this.state;
+      this.#parked = { position, duration };
+      this.#silent = true;
+      this.#audio.loop = true;
+      this.#audio.src = quiet();
+    }
+    if (this.#audio.paused) this.#play();
     this.#changed();
   }
 
@@ -317,7 +336,7 @@ export class Player extends EventTarget {
   #connectLockScreen() {
     const on = (action, fn) => { try { this.#session?.setActionHandler(action, fn); } catch { /* not supported */ } };
     on('play', () => { if (this.#loadedId) this.#resume(); });
-    on('pause', () => this.#park());
+    on('pause', () => this.#pausedOnLockScreen());
     on('nexttrack', () => this.next());
     on('previoustrack', () => this.previous());
     on('seekto', e => this.seek(e.seekTime));
@@ -344,7 +363,8 @@ export class Player extends EventTarget {
     this.#session.playbackState = playing ? 'playing' : 'paused';
     if (duration > 0) {
       try {
-        this.#session.setPositionState({ duration, playbackRate: speed, position: Math.min(position, duration) });
+        // iPhone thinks silence is a playing song and would count on, so tell it that time hardly moves (0 is not allowed).
+        this.#session.setPositionState({ duration, playbackRate: this.#silent ? 0.001 : speed, position: Math.min(position, duration) });
       } catch { /* only affects the progress bar */ }
     }
   }
