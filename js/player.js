@@ -28,20 +28,28 @@ export class Player extends EventTarget {
   #failsInARow = 0;
   #edited = false;    // the sound was changed while paused: load it again before playing
   #finished = false;  // played to the end, so the next play is a new start
+  #rested = false;    // the music has been paused, so the phone may have shut its sound down
+  #reloading = null;  // {position, duration} while the same song is being put in again
+  #soundSession;
 
-  constructor(audio, { loadAudio, describe, session = navigator.mediaSession }) {
+  constructor(audio, { loadAudio, describe, session = navigator.mediaSession, soundSession = navigator.audioSession }) {
     super();
     this.#audio = audio;
     this.#load = loadAudio;
     this.#describe = describe;
     this.#session = session;
+    this.#soundSession = soundSession;
     audio.addEventListener('ended', () => this.#onEnded());
     audio.addEventListener('error', () => { if (this.#loadedId) this.#onBroken(this.#loadedId); });
     audio.addEventListener('playing', () => {
       if (!this.#loadedId) return;
       this.#failsInARow = 0;
+      this.#rested = false;       // also when the phone starts it again by itself, like after a call
       if (audio.playbackRate !== this.state.speed) setSpeed(audio, this.state.speed);   // in case the phone reset it
     });
+    // Songs also "pause" when they end, but then the next one follows by itself.
+    audio.addEventListener('pause', () => { if (audio.paused && !audio.ended) this.#rested = true; });
+    audio.addEventListener('loadedmetadata', () => this.#reloaded());
     for (const e of ['play', 'pause', 'durationchange', 'seeked']) audio.addEventListener(e, () => this.#changed());
     audio.addEventListener('timeupdate', () => this.dispatchEvent(new Event('time')));
     this.#connectLockScreen();
@@ -49,11 +57,12 @@ export class Player extends EventTarget {
 
   get state() {
     const loaded = this.#loadedId !== null;
+    const { currentTime, duration } = this.#audio;
     return {
       id: this.#queue?.current ?? null,
       playing: loaded && !this.#audio.paused,
-      position: loaded ? this.#audio.currentTime : 0,
-      duration: loaded && Number.isFinite(this.#audio.duration) ? this.#audio.duration : 0,
+      position: loaded ? this.#reloading?.position ?? currentTime : 0,
+      duration: loaded ? this.#reloading?.duration ?? (Number.isFinite(duration) ? duration : 0) : 0,
       speed: loaded ? this.#describe(this.#loadedId).speed ?? 1 : 1,
       shuffle: this.#shuffle,
       repeat: this.#repeat,
@@ -83,8 +92,8 @@ export class Player extends EventTarget {
 
   previous() {
     if (!this.#queue) return;
-    if (this.#audio.currentTime > 3) {
-      this.#audio.currentTime = 0;
+    if (this.state.position > 3) {
+      this.seek(0);
       this.#announceStart();
       return;
     }
@@ -93,7 +102,9 @@ export class Player extends EventTarget {
   }
 
   seek(seconds) {
-    if (this.#loadedId) this.#audio.currentTime = seconds;
+    if (!this.#loadedId) return;
+    if (this.#reloading) this.#reloading.position = seconds;
+    this.#audio.currentTime = seconds;
   }
 
   setShuffle(on) {
@@ -146,6 +157,7 @@ export class Player extends EventTarget {
     if (!this.#loadedId) return;
     const next = this.#queue.advance(this.#repeat);
     this.#finished = true;
+    this.#rested = next === null;
     if (next === null) return this.#changed();
     if (next === this.#loadedId) return this.#resume();
     // Must happen right now, not after waiting for anything: a locked iPhone may freeze us in the silence.
@@ -176,6 +188,7 @@ export class Player extends EventTarget {
     this.#url = url;
     this.#loadedId = id;
     this.#edited = this.#finished = false;
+    this.#reloading = null;
     this.#audio.src = url;      // set right before play(): avoids an iOS 26 bug where there is no sound
     setSpeed(this.#audio, this.state.speed);
     this.#announceStart();
@@ -187,6 +200,7 @@ export class Player extends EventTarget {
 
   #resume() {
     if (this.#edited) return this.#start();
+    if (this.#rested) this.#reload(this.#audio.ended ? 0 : this.state.position);
     if (this.#finished) {
       this.#finished = false;
       this.#announceStart();
@@ -194,12 +208,43 @@ export class Player extends EventTarget {
     this.#play();
   }
 
+  /** Puts the same song in again: after a pause, iPhone can play the old one without any sound. */
+  #reload(position) {
+    this.#reloading = { position, duration: this.state.duration };
+    this.#audio.src = this.#url;
+    setSpeed(this.#audio, this.state.speed);
+    this.#audio.currentTime = position;
+  }
+
+  #reloaded() {
+    if (!this.#reloading) return;
+    const { position } = this.#reloading;
+    this.#reloading = null;
+    if (Math.abs(this.#audio.currentTime - position) > 0.3) this.#audio.currentTime = position;   // it was too early before
+  }
+
   #announceStart() {
     this.dispatchEvent(new CustomEvent('start', { detail: { id: this.#loadedId } }));
   }
 
   #play() {
+    if (this.#rested) this.#wakeSound();
     this.#audio.play()?.catch(() => this.#changed());   // refusals show as "paused"; broken files fire 'error'
+  }
+
+  /**
+   * While music is paused, iOS can shut down the part of the phone that plays it. The new one is not told that this
+   * is music, so it stays silent, and shows skip-10-seconds instead of next and back. iPhone only passes on changes,
+   * so change both and change them back. Never do this while playing: a locked phone could stop the music.
+   */
+  #wakeSound() {
+    this.#rested = false;
+    if (this.#soundSession) {
+      this.#soundSession.type = 'transient-solo';
+      this.#soundSession.type = 'playback';
+    }
+    this.#onButton('seekto', null);
+    setTimeout(() => this.#connectSeekBar(), 100);      // at the same moment the two would cancel out
   }
 
   async #prepareNext() {
@@ -231,7 +276,7 @@ export class Player extends EventTarget {
   #stop() {
     this.#turn++;
     this.#queue = null;
-    this.#loadedId = null;
+    this.#loadedId = this.#reloading = null;
     this.#audio.pause();
     this.#audio.removeAttribute('src');
     this.#audio.load();
@@ -254,12 +299,17 @@ export class Player extends EventTarget {
   }
 
   #connectLockScreen() {
-    const on = (action, fn) => { try { this.#session?.setActionHandler(action, fn); } catch { /* not supported */ } };
-    on('play', () => { if (this.#loadedId) this.#resume(); });
-    on('pause', () => this.#audio.pause());
-    on('nexttrack', () => this.next());
-    on('previoustrack', () => this.previous());
-    on('seekto', e => this.seek(e.seekTime));
+    this.#onButton('play', () => { if (this.#loadedId) this.#resume(); });
+    this.#onButton('pause', () => this.#audio.pause());
+    this.#onButton('nexttrack', () => this.next());
+    this.#onButton('previoustrack', () => this.previous());
+    this.#connectSeekBar();
+  }
+
+  #connectSeekBar() { this.#onButton('seekto', e => this.seek(e.seekTime)); }
+
+  #onButton(action, fn) {
+    try { this.#session?.setActionHandler(action, fn); } catch { /* not supported */ }
   }
 
   #updateLockScreen() {
