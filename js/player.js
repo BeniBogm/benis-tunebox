@@ -10,7 +10,7 @@ const STAY_AWAKE = 30 * 60_000;
 
 let quietUrl = null;
 /** Two seconds of complete silence, made to be repeated. */
-function quiet() {
+export function quiet() {
   if (quietUrl) return quietUrl;
   const rate = 8000, samples = rate * 2, v = new DataView(new ArrayBuffer(44 + samples * 2));
   const text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));

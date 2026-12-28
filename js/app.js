@@ -267,6 +267,9 @@ function settingsScreen() {
   showDarken();
   darken.addEventListener('input', () => { showDarken(); setBackground({ darken: Number(darken.value) }, { redraw: false }); });
 
+  const version = el('span', { class: 'soft' }, '…');
+  Promise.resolve(globalThis.caches?.keys()).then(names => { version.textContent = names?.find(n => n.startsWith('benis-tunebox-'))?.slice(14) ?? 'Not known'; });
+
   const space = el('span', { class: 'soft' }, '…');
   navigator.storage?.estimate?.().then(({ usage }) => { space.textContent = size(usage); }, () => { space.textContent = 'Not known'; });
 
@@ -283,7 +286,11 @@ function settingsScreen() {
       el('h2', {}, 'On this phone'),
       el('div', { class: 'line' }, el('span', {}, 'Songs'), el('span', { class: 'soft' }, String(state.songs.length))),
       el('div', { class: 'line' }, el('span', {}, 'Playlists'), el('span', { class: 'soft' }, String(state.playlists.length))),
-      el('div', { class: 'line' }, el('span', {}, 'Space used'), space)),
+      el('div', { class: 'line' }, el('span', {}, 'Space used'), space),
+      el('div', { class: 'line' }, el('span', {}, 'App version'), version)),
+    el('section', { class: 'group' },
+      el('h2', {}, 'No sound after a pause?'),
+      el('button', { class: 'line', onclick: () => { location.href = 'soundtest.html'; } }, icon('note'), el('span', {}, 'Do the sound test'))),
   ];
 }
 
