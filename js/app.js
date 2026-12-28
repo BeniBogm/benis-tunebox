@@ -1,0 +1,578 @@
+import { COLOURS, applyBackground, preparePhoto, readChoice, saveChoice } from './background.js';
+import { coverFrom } from './cover.js';
+import { openStore } from './db.js';
+import { extractSong } from './extract.js';
+import { Player } from './player.js';
+import { askText, askYes, chooseFrom, count, el, icon, makeSortable, openSheet, setIcon, time, toast } from './ui.js';
+
+const $ = id => document.getElementById(id);
+const view = $('view');
+
+const state = {
+  songs: [], playlists: [],
+  tab: 'songs',
+  listId: null,       // the playlist that is open, if any
+  ordering: false,    // is the open playlist being put in order?
+  query: '',
+  source: null,       // what is playing: 'songs' or a playlist id
+};
+let store, player;
+
+const songById = id => state.songs.find(s => s.id === id);
+const listById = id => state.playlists.find(p => p.id === id);
+const songsIn = list => list.songIds.map(songById).filter(Boolean);
+const idsOf = source => source === 'songs' ? state.songs.map(s => s.id) : listById(source)?.songIds;
+
+// Runs something the user asked for, and says so in plain words if it fails.
+const attempt = fn => async (...args) => {
+  try { return await fn(...args); } catch (e) {
+    console.error(e);
+    toast(e.code ? e.message : 'Something went wrong. Try again.');
+  }
+};
+
+// ---------- covers ----------
+const coverUrls = new Map();
+function coverUrl(id) {
+  if (!songById(id)?.hasCover) return Promise.resolve(null);
+  if (!coverUrls.has(id)) {
+    const entry = { url: null };
+    entry.promise = store.getCover(id).then(
+      blob => (entry.url = blob && URL.createObjectURL(blob)),
+      () => { coverUrls.delete(id); return null; });
+    coverUrls.set(id, entry);
+  }
+  return coverUrls.get(id).promise;
+}
+const whenSeen = new IntersectionObserver(entries => entries.forEach(e => {
+  if (!e.isIntersecting) return;
+  whenSeen.unobserve(e.target);
+  fillTile(e.target, e.target.dataset.cover);
+}), { rootMargin: '300px' });
+
+async function fillTile(tile, id) {
+  const url = await coverUrl(id);
+  if (url) tile.append(el('img', { src: url, alt: '' }));
+}
+function tile(id, extra = '') {
+  const hue = [...(id ?? 'x')].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+  const node = el('div', { class: `tile ${extra}`, style: `--hue:${hue}`, 'data-cover': id }, icon('note'));
+  if (id) whenSeen.observe(node);
+  return node;
+}
+function listTile(list, extra = '') {
+  const ids = songsIn(list).map(s => s.id);
+  if (ids.length < 4) return tile(ids[0] ?? list.id, extra);
+  return el('div', { class: `tile four ${extra}` }, ids.slice(0, 4).map(id => tile(id)));
+}
+
+// ---------- data ----------
+async function refresh() {
+  [state.songs, state.playlists] = await Promise.all([store.listSongs(), store.listPlaylists()]);
+  if (state.listId && !listById(state.listId)) { state.listId = null; state.ordering = false; }
+  render();
+  followSource();
+}
+function followSource() {
+  const ids = state.source && idsOf(state.source);
+  if (ids) player.listChanged(ids);
+}
+function play(source, startId) {
+  state.source = source;
+  player.playFrom(idsOf(source), startId);
+}
+
+// ---------- screens ----------
+const TITLES = { songs: 'Songs', playlists: 'Playlists', settings: 'Settings' };
+const SEARCH_FROM = 9;      // fewer songs than this fit on one screen, so a search box would only be in the way
+
+function go(tab) {
+  state.tab = tab;
+  state.listId = null;
+  state.ordering = false;
+  render();
+}
+
+function render() {
+  const list = state.listId && listById(state.listId);
+  const screen = list ? list.id : state.tab;
+  const keepScroll = view.dataset.screen === screen ? view.scrollTop : 0;
+  view.dataset.screen = screen;
+
+  $('back').hidden = !list || state.ordering;
+  $('title').textContent = list ? list.name : TITLES[state.tab];
+  $('actions').replaceChildren(...headerActions(list));
+  for (const tab of Object.keys(TITLES)) {
+    if (state.tab === tab) $('tab-' + tab).setAttribute('aria-current', 'page');
+    else $('tab-' + tab).removeAttribute('aria-current');
+  }
+  const content = list ? playlistScreen(list) : { songs: songsScreen, playlists: playlistsScreen, settings: settingsScreen }[state.tab]();
+  view.replaceChildren(...content.filter(Boolean));
+  view.scrollTop = keepScroll;
+  showPlaying();
+}
+
+function headerActions(list) {
+  const button = (name, label, onclick) => el('button', { class: 'icon strong', 'aria-label': label, onclick }, icon(name));
+  if (list && state.ordering) return [el('button', { class: 'text-button', onclick: () => { state.ordering = false; render(); } }, 'Done')];
+  if (list) return [button('dots', `More for ${list.name}`, () => listMenu(list))];
+  if (state.tab === 'songs' && state.songs.length) return [button('plus', 'Import videos', () => $('picker').click())];
+  if (state.tab === 'playlists' && state.playlists.length) return [button('plus', 'New playlist', newPlaylist)];
+  return [];
+}
+
+function songsScreen() {
+  if (!state.songs.length) {
+    return [installCard(), empty('No songs yet', 'Save a video to your phone, then import it here.', 'Import videos', () => $('picker').click())];
+  }
+  const rows = el('ul', { class: 'rows' });
+  const none = el('p', { class: 'soft center' });
+  const fill = () => {
+    const words = state.query.trim().toLowerCase();
+    const found = state.songs.filter(s => s.name.toLowerCase().includes(words));
+    rows.replaceChildren(...found.map(s => songRow(s, 'songs')));
+    none.textContent = found.length ? '' : `No songs called “${state.query.trim()}”.`;
+    showPlaying();
+  };
+  if (state.songs.length < SEARCH_FROM) state.query = '';
+  fill();
+  if (state.songs.length < SEARCH_FROM) return [installCard(), rows];
+  const input = el('input', { class: 'field', type: 'search', placeholder: 'Search', 'aria-label': 'Search songs', autocomplete: 'off', enterkeyhint: 'search' });
+  input.value = state.query;
+  input.addEventListener('input', () => { state.query = input.value; fill(); });
+  return [installCard(), el('label', { class: 'search' }, icon('search'), input), rows, none];
+}
+
+function playlistsScreen() {
+  if (!state.playlists.length) return [empty('No playlists yet', 'Group your songs any way you like.', 'New playlist', newPlaylist)];
+  return [el('ul', { class: 'grid' }, state.playlists.map(list => el('li', {},
+    el('button', { class: 'album', onclick: () => { state.listId = list.id; render(); } },
+      listTile(list, 'fill'),
+      el('span', { class: 'row-name' }, list.name),
+      el('span', { class: 'small soft' }, count(songsIn(list).length, 'song'))))))];
+}
+
+function playlistScreen(list) {
+  const songs = songsIn(list);
+  if (!songs.length) return [empty('Nothing in here yet', 'Pick some of your songs.', 'Add songs', () => pickSongs(list))];
+  const rows = el('ul', { class: 'rows' }, songs.map(s => (state.ordering ? orderRow(s) : songRow(s, list.id))));
+  if (state.ordering) {
+    makeSortable(rows, view, attempt(async ids => {
+      list.songIds = ids;
+      followSource();
+      await store.setPlaylistSongs(list.id, ids);
+    }));
+    return [el('p', { class: 'soft hint' }, 'Drag the songs into the order you want.'), rows];
+  }
+  const total = songs.reduce((t, s) => t + s.duration, 0);
+  const start = shuffle => {
+    player.setShuffle(shuffle);
+    play(list.id, list.songIds[shuffle ? Math.floor(Math.random() * list.songIds.length) : 0]);
+  };
+  return [
+    el('div', { class: 'list-head' },
+      listTile(list, 'huge'),
+      el('p', { class: 'small soft' }, `${count(songs.length, 'song')} · ${time(total)}`),
+      el('div', { class: 'pair' },
+        el('button', { class: 'button accent', onclick: () => start(false) }, icon('play'), 'Play'),
+        el('button', { class: 'button', onclick: () => start(true) }, icon('shuffle'), 'Shuffle'))),
+    rows,
+    el('button', { class: 'text-button wide', onclick: () => pickSongs(list) }, icon('plus'), 'Add songs'),
+  ];
+}
+
+function songRow(song, source) {
+  return el('li', { class: 'row', 'data-id': song.id },
+    el('button', { class: 'row-main', onclick: () => play(source, song.id) },
+      tile(song.id), el('span', { class: 'row-name' }, song.name),
+      el('span', { class: 'playing-mark' }, icon('bars')), el('span', { class: 'small soft' }, time(song.duration))),
+    el('button', { class: 'icon', 'aria-label': `More for ${song.name}`, onclick: () => songMenu(song, source) }, icon('dots')));
+}
+
+function orderRow(song) {
+  return el('li', { class: 'row', 'data-id': song.id },
+    el('div', { class: 'row-main' }, tile(song.id), el('span', { class: 'row-name' }, song.name)),
+    el('button', { class: 'icon grip', 'aria-label': `Move ${song.name}. Use the up and down arrow keys.` }, icon('grip')));
+}
+
+function empty(title, text, action, onclick) {
+  return el('div', { class: 'empty' }, el('h2', {}, title), el('p', { class: 'soft' }, text),
+    el('button', { class: 'button accent', onclick }, action));
+}
+
+// Songs saved in a Safari tab do not show up in the Home Screen app, so say this before anything is imported.
+function installCard() {
+  if (!('standalone' in navigator) || navigator.standalone) return null;
+  return el('div', { class: 'card' }, el('h2', {}, 'Put this on your Home Screen first'),
+    el('p', {}, 'Tap Share, then “Add to Home Screen”, and open it from there. Songs you import in Safari will not be in the Home Screen app.'));
+}
+
+// ---------- settings ----------
+const background = { choice: readChoice(), photoUrl: null };
+applyBackground(background.choice, null);      // before anything else shows, so the colour does not flash
+
+function setBackground(changes, { redraw = true } = {}) {
+  Object.assign(background.choice, changes);
+  applyBackground(background.choice, background.photoUrl);
+  saveChoice(background.choice);
+  if (redraw) render();
+}
+
+function settingsScreen() {
+  const { choice, photoUrl } = background;
+  const isPhoto = choice.kind === 'photo' && !!photoUrl;
+  const isListed = COLOURS.some(([, value]) => value === choice.colour);
+  const swatch = (label, on, style, onclick) => el('button', { class: 'swatch', role: 'radio', 'aria-checked': String(on), 'aria-label': label, style, onclick });
+
+  const own = el('input', { type: 'color', value: choice.colour, 'aria-label': 'Pick your own colour' });
+  own.addEventListener('input', () => setBackground({ kind: 'colour', colour: own.value }, { redraw: false }));
+  own.addEventListener('change', () => render());
+
+  const darken = el('input', { class: 'bar', type: 'range', min: 30, max: 90, step: 1, 'aria-label': 'How dark the photo is' });
+  const showDarken = () => darken.style.setProperty('--part', `${(darken.value - 30) / 0.6}%`);
+  darken.value = choice.darken;
+  showDarken();
+  darken.addEventListener('input', () => { showDarken(); setBackground({ darken: Number(darken.value) }, { redraw: false }); });
+
+  const space = el('span', { class: 'soft' }, '…');
+  navigator.storage?.estimate?.().then(({ usage }) => { space.textContent = size(usage); }, () => { space.textContent = 'Not known'; });
+
+  return [
+    el('section', { class: 'group' },
+      el('h2', {}, 'Background'),
+      el('div', { class: 'swatches', role: 'radiogroup', 'aria-label': 'Background' },
+        COLOURS.map(([name, value]) => swatch(name, !isPhoto && choice.colour === value, `background:${value}`, () => setBackground({ kind: 'colour', colour: value }))),
+        el('label', { class: 'swatch rainbow', 'data-on': !isPhoto && !isListed }, own),
+        photoUrl && swatch('Your photo', isPhoto, `background-image:url("${photoUrl}")`, () => setBackground({ kind: 'photo' }))),
+      el('button', { class: 'line', onclick: () => $('photo-picker').click() }, icon('image'), el('span', {}, photoUrl ? 'Choose another photo' : 'Use a photo')),
+      isPhoto && el('label', { class: 'line' }, el('span', {}, 'Darken'), darken)),
+    el('section', { class: 'group' },
+      el('h2', {}, 'On this phone'),
+      el('div', { class: 'line' }, el('span', {}, 'Songs'), el('span', { class: 'soft' }, String(state.songs.length))),
+      el('div', { class: 'line' }, el('span', {}, 'Playlists'), el('span', { class: 'soft' }, String(state.playlists.length))),
+      el('div', { class: 'line' }, el('span', {}, 'Space used'), space)),
+  ];
+}
+
+const size = bytes => {
+  if (!Number.isFinite(bytes)) return 'Not known';
+  const mb = bytes / 1e6;
+  return mb < 1 ? 'Under 1 MB' : mb < 1000 ? `${Math.round(mb)} MB` : `${(mb / 1000).toFixed(1)} GB`;
+};
+
+const usePhoto = attempt(async file => {
+  const photo = await preparePhoto(file);
+  await store.savePhoto(photo);
+  if (background.photoUrl) URL.revokeObjectURL(background.photoUrl);
+  background.photoUrl = URL.createObjectURL(new Blob([photo.buffer], { type: photo.type }));
+  setBackground({ kind: 'photo' });
+});
+
+// ---------- menus ----------
+const songMenu = attempt(async (song, source) => {
+  const inList = source !== 'songs' && listById(source);
+  const choice = await chooseFrom(song.name, [
+    { icon: 'list', label: 'Add to playlist', value: 'add' },
+    { icon: 'pencil', label: 'Rename', value: 'rename' },
+    inList && { icon: 'minus', label: `Remove from ${inList.name}`, value: 'remove' },
+    { icon: 'trash', label: 'Delete song', value: 'delete', danger: true },
+  ]);
+  if (choice === 'add') await addToPlaylist(song);
+  if (choice === 'rename') {
+    const name = await askText({ title: 'Rename song', value: song.name, placeholder: 'Song name', action: 'Save' });
+    if (name) { await store.renameSong(song.id, name); await refresh(); }
+  }
+  if (choice === 'remove') {
+    await store.setPlaylistSongs(inList.id, inList.songIds.filter(id => id !== song.id));
+    await refresh();
+  }
+  if (choice === 'delete' && await askYes({ title: `Delete “${song.name}”?`, text: 'It goes from your songs and every playlist. You cannot undo this.', action: 'Delete' })) {
+    await store.deleteSong(song.id);
+    player.songDeleted(song.id);
+    const url = coverUrls.get(song.id)?.url;
+    coverUrls.delete(song.id);
+    await refresh();
+    if (url) URL.revokeObjectURL(url);
+  }
+});
+
+const listMenu = attempt(async list => {
+  const choice = await chooseFrom(list.name, [
+    { icon: 'plus', label: 'Add songs', value: 'add' },
+    list.songIds.length > 1 && { icon: 'grip', label: 'Change order', value: 'order' },
+    { icon: 'pencil', label: 'Rename', value: 'rename' },
+    { icon: 'trash', label: 'Delete playlist', value: 'delete', danger: true },
+  ]);
+  if (choice === 'add') await pickSongs(list);
+  if (choice === 'order') { state.ordering = true; render(); }
+  if (choice === 'rename') {
+    const name = await askText({ title: 'Rename playlist', value: list.name, placeholder: 'Playlist name', action: 'Save' });
+    if (name) { await store.renamePlaylist(list.id, name); await refresh(); }
+  }
+  if (choice === 'delete' && await askYes({ title: `Delete “${list.name}”?`, text: 'Your songs stay in Songs.', action: 'Delete' })) {
+    await store.deletePlaylist(list.id);
+    await refresh();
+  }
+});
+
+const addToPlaylist = attempt(async song => {
+  const choice = await chooseFrom('Add to playlist', [
+    { icon: 'plus', label: 'New playlist', value: 'new' },
+    ...state.playlists.map(p => ({ icon: p.songIds.includes(song.id) ? 'check' : 'list', label: p.name, value: p.id })),
+  ]);
+  if (!choice) return;
+  let list = listById(choice);
+  if (choice === 'new') {
+    const name = await askText({ title: 'New playlist', placeholder: 'Playlist name', action: 'Create' });
+    if (!name) return;
+    list = await store.createPlaylist(name);
+  }
+  await store.addToPlaylist(list.id, song.id);
+  await refresh();
+  toast(`Added to ${list.name}`);
+});
+
+const newPlaylist = attempt(async () => {
+  const name = await askText({ title: 'New playlist', placeholder: 'Playlist name', action: 'Create' });
+  if (!name) return;
+  const list = await store.createPlaylist(name);
+  state.listId = list.id;
+  await refresh();
+});
+
+const pickSongs = attempt(async list => {
+  if (!state.songs.length) return toast('Import a song first.');
+  const picked = new Set(list.songIds);
+  const sheet = openSheet('Add songs', el('div', { class: 'stack tall' },
+    el('h2', {}, 'Add songs'),
+    el('ul', { class: 'rows scroll' }, state.songs.map(s => {
+      const row = el('button', {
+        class: 'row-main', role: 'checkbox', 'aria-checked': String(picked.has(s.id)),
+        onclick: () => {
+          if (picked.has(s.id)) picked.delete(s.id); else picked.add(s.id);
+          row.setAttribute('aria-checked', String(picked.has(s.id)));
+        },
+      }, tile(s.id), el('span', { class: 'row-name' }, s.name), el('span', { class: 'tick' }, icon('check')));
+      return el('li', { class: 'row' }, row);
+    })),
+    el('button', { class: 'button accent', onclick: () => sheet.close(true) }, 'Done')));
+  if (!await sheet.closed) return;
+  const kept = list.songIds.filter(id => picked.has(id));
+  await store.setPlaylistSongs(list.id, [...kept, ...[...picked].filter(id => !kept.includes(id))]);
+  await refresh();
+});
+
+// ---------- importing ----------
+const importFiles = attempt(async files => {
+  let saved = 0;
+  for (const [i, file] of files.entries()) if (await nameSheet(file, i + 1, files.length)) saved++;
+  if (!saved) return;
+  navigator.storage?.persist?.();
+  state.query = '';
+  go('songs');
+  await refresh();
+  toast(`${count(saved, 'song')} added`);
+});
+
+function nameSheet(file, number, total) {
+  const songReady = extractSong(file);
+  const coverReady = coverFrom(file);
+  const picture = tile(null, 'huge');
+  const title = el('h2', {}, total > 1 ? `Name this song (${number} of ${total})` : 'Name this song');
+  const input = el('input', { class: 'field', type: 'text', maxlength: 120, placeholder: 'Song name', 'aria-label': 'Song name', autocomplete: 'off', enterkeyhint: 'done' });
+  const status = el('p', { class: 'soft', role: 'status' }, 'Taking out the sound…');
+  const skip = el('button', { class: 'button', type: 'button', onclick: () => sheet.close(false) }, 'Skip');
+  const save = el('button', { class: 'button accent', type: 'submit', disabled: true }, 'Save');
+  input.addEventListener('input', () => { save.disabled = !input.value.trim(); });
+
+  coverReady.then(cover => {
+    if (!cover) return;
+    const url = URL.createObjectURL(new Blob([cover.buffer], { type: cover.type }));
+    picture.append(el('img', { src: url, alt: '', onload: () => URL.revokeObjectURL(url) }));
+  });
+  songReady.then(
+    song => { status.textContent = `Sound ready · ${time(song.duration)}`; },
+    error => {
+      title.textContent = total > 1 ? `Could not import this one (${number} of ${total})` : 'Could not import this';
+      status.textContent = `${file.name}: ${error.message}`;
+      input.remove(); save.remove();
+      skip.textContent = 'OK';
+      skip.classList.add('accent');
+    });
+
+  const form = el('form', {
+    class: 'stack', onsubmit: async e => {
+      e.preventDefault();
+      if (!input.value.trim() || save.disabled) return;
+      save.disabled = skip.disabled = true;
+      save.textContent = 'Saving…';
+      try {
+        const song = await songReady;
+        await store.addSong({ name: input.value, duration: song.duration, audio: song, cover: await coverReady });
+        sheet.close(true);
+      } catch (error) {
+        if (save.isConnected) status.textContent = error.message;
+        save.disabled = skip.disabled = false;
+        save.textContent = 'Save';
+      }
+    },
+  }, picture, title, input, status, el('div', { class: 'pair' }, skip, save));
+  const sheet = openSheet('Name this song', form, { dismissable: false });
+  input.focus();
+  return sheet.closed;
+}
+
+// ---------- player ----------
+const full = buildFullPlayer();
+let scrubbing = false;
+
+function buildFullPlayer() {
+  const p = {
+    close: el('button', { class: 'icon', 'aria-label': 'Close player', onclick: () => p.dialog.close() }, icon('down')),
+    menu: el('button', { class: 'icon', 'aria-label': 'More for this song', onclick: () => { const s = songById(player.state.id); if (s) songMenu(s, 'songs'); } }, icon('dots')),
+    cover: el('div', { class: 'full-cover' }),
+    name: el('h2', { class: 'full-name' }),
+    bar: el('input', { class: 'bar', type: 'range', min: 0, max: 1, step: 'any', value: 0, 'aria-label': 'Position in song' }),
+    now: el('span', {}, '0:00'), left: el('span', {}, '0:00'),
+    shuffle: el('button', { class: 'icon', onclick: () => player.setShuffle(!player.state.shuffle) }),
+    previous: el('button', { class: 'icon', onclick: () => player.previous() }),
+    play: el('button', { class: 'big-play', onclick: () => player.toggle() }),
+    next: el('button', { class: 'icon', onclick: () => player.next() }),
+    repeat: el('button', { class: 'icon', onclick: () => player.setRepeat({ off: 'all', all: 'one', one: 'off' }[player.state.repeat]) }),
+  };
+  p.bar.addEventListener('input', () => { scrubbing = true; showTime(); });
+  p.bar.addEventListener('change', () => { player.seek(Number(p.bar.value)); scrubbing = false; });
+  p.dialog = el('dialog', { class: 'full', 'aria-label': 'Player', tabindex: -1 },
+    el('div', { class: 'full-top' }, p.close, p.menu), p.cover, p.name,
+    el('div', { class: 'bar-area' }, p.bar, el('div', { class: 'times' }, p.now, p.left)),
+    el('div', { class: 'controls' }, p.shuffle, p.previous, p.play, p.next, p.repeat));
+  document.body.append(p.dialog);
+  return p;
+}
+
+let shownId = null, shownName = null;
+function showPlaying() {
+  const { id, playing, shuffle, repeat } = player.state;
+  const song = id && songById(id);
+  $('mini').hidden = !song;
+  if (!song && full.dialog.open) full.dialog.close();
+  if (song && (shownId !== id || shownName !== song.name)) {
+    $('mini-open').replaceChildren(tile(id), el('span', { class: 'row-name' }, song.name));
+    full.name.textContent = song.name;
+    if (shownId !== id) {
+      full.cover.replaceChildren(tile(id, 'giant'));
+      tintFrom(id);
+    }
+  }
+  shownId = song ? id : null;
+  shownName = song ? song.name : null;
+
+  setIcon($('mini-play'), playing ? 'pause' : 'play', playing ? 'Pause' : 'Play');
+  setIcon(full.play, playing ? 'pause' : 'play', playing ? 'Pause' : 'Play');
+  setIcon(full.shuffle, 'shuffle', 'Shuffle');
+  full.shuffle.setAttribute('aria-pressed', String(shuffle));
+  setIcon(full.repeat, repeat === 'one' ? 'repeat1' : 'repeat', { off: 'Repeat is off', all: 'Repeating all', one: 'Repeating this song' }[repeat]);
+  full.repeat.classList.toggle('on', repeat !== 'off');
+  for (const row of view.querySelectorAll('.row[data-id]')) {
+    const here = row.dataset.id === id;
+    row.classList.toggle('now', here);
+  }
+  showTime();
+}
+
+function showTime() {
+  const { position, duration } = player.state;
+  if (!scrubbing) {
+    full.bar.max = duration || 1;
+    full.bar.value = position;
+  }
+  const at = Number(full.bar.value), part = duration ? at / duration : 0;
+  full.bar.style.setProperty('--part', `${part * 100}%`);
+  full.bar.setAttribute('aria-valuetext', `${time(at)} of ${time(duration)}`);
+  full.now.textContent = time(at);
+  full.left.textContent = time(duration);
+  $('mini-bar').style.transform = `scaleX(${part})`;
+}
+
+// The player background takes on the colour of the cover.
+async function tintFrom(id) {
+  full.dialog.style.removeProperty('--tint');
+  const url = await coverUrl(id);
+  if (!url || shownId !== id) return;
+  const img = new Image();
+  img.src = url;
+  try { await img.decode(); } catch { return; }
+  const size = 24;
+  const ctx = el('canvas', { width: size, height: size }).getContext('2d');
+  ctx.drawImage(img, 0, 0, size, size);
+  const colour = mainColour(ctx.getImageData(0, 0, size, size).data);
+  if (shownId === id) full.dialog.style.setProperty('--tint', `rgb(${colour.join(' ')})`);
+}
+
+// Average colour, where vivid pixels count for more than grey ones. Kept dark enough for white text on top.
+function mainColour(px) {
+  const sum = [0, 0, 0];
+  let weights = 0;
+  for (let i = 0; i < px.length; i += 4) {
+    const rgb = [px[i], px[i + 1], px[i + 2]];
+    const weight = 4 + Math.max(...rgb) - Math.min(...rgb);
+    rgb.forEach((v, c) => { sum[c] += v * weight; });
+    weights += weight;
+  }
+  const mean = sum.map(v => v / weights);
+  const dim = Math.min(1, 150 / Math.max(...mean, 1));
+  return mean.map(v => Math.round(v * dim));
+}
+
+// ---------- start ----------
+async function start() {
+  $('back').append(icon('left'));
+  $('mini-next').append(icon('next'));
+  setIcon(full.previous, 'previous', 'Previous song');
+  setIcon(full.next, 'next', 'Next song');
+  $('tab-songs').append(icon('note'), 'Songs');
+  $('tab-playlists').append(icon('list'), 'Playlists');
+  $('tab-settings').append(icon('settings'), 'Settings');
+
+  store = await openStore();
+  const photo = await store.getPhoto();
+  if (photo) {
+    background.photoUrl = URL.createObjectURL(photo);
+    applyBackground(background.choice, background.photoUrl);
+  }
+  player = new Player($('audio'), {
+    // The cover is fetched together with the sound, so the lock screen has it straight away.
+    loadAudio: async id => (await Promise.all([store.getAudio(id), coverUrl(id)]))[0],
+    describe: id => ({ name: songById(id)?.name ?? '', artwork: coverUrls.get(id)?.url ?? null }),
+  });
+  player.addEventListener('change', showPlaying);
+  player.addEventListener('time', showTime);
+  player.addEventListener('problem', e => toast(`“${songById(e.detail.id)?.name ?? 'A song'}” would not play, so it was skipped.`));
+
+  $('back').onclick = () => { state.listId = null; render(); };
+  for (const tab of Object.keys(TITLES)) $('tab-' + tab).onclick = () => go(tab);
+  $('mini-open').onclick = () => { full.dialog.showModal(); full.dialog.focus(); };   // not the close button, which would look selected
+  $('mini-play').onclick = () => player.toggle();
+  $('mini-next').onclick = () => player.next();
+  $('picker').onchange = e => {
+    const files = [...e.target.files];
+    e.target.value = '';        // so the same video can be picked again
+    if (files.length) importFiles(files);
+  };
+
+  $('photo-picker').onchange = e => {
+    const [file] = e.target.files;
+    e.target.value = '';
+    if (file) usePhoto(file);
+  };
+
+  navigator.storage?.persist?.();
+  navigator.serviceWorker?.register('sw.js').catch(e => console.warn('Offline mode is not available', e));
+  await refresh();
+}
+
+start().catch(e => {
+  console.error(e);
+  view.replaceChildren(el('div', { class: 'empty' }, el('h2', {}, 'Could not open your songs'),
+    el('p', { class: 'soft' }, 'Close the app fully and open it again. If you are in a private tab, use a normal one.')));
+});

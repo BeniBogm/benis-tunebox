@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Benis Tunebox tests</title>
+<pre id="out">Running...</pre>
+<script type="module">
+  import { run } from './harness.js';
+  // ?only=import runs just the tests whose name contains "import"
+  const files = ['import', 'db', 'queue', 'player', 'background'];
+  const broken = [];
+  for (const f of files) {
+    try { await import(`./${f}.test.js`); } catch (e) { broken.push(`${f}.test.js could not load -> ${e.message}`); }
+  }
+  const results = await run(new URLSearchParams(location.search).get('only') ?? '');
+  window.testResults = { ...results, broken };
+  document.getElementById('out').textContent = JSON.stringify(window.testResults, null, 2);
+</script>
+</html>
