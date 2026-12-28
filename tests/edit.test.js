@@ -46,11 +46,12 @@ test('edit: a trim and bass can be changed and undone, and survive closing the a
   const { id } = await store.addSong({ name: 'A', duration: 60, audio: { buffer: new Uint8Array([1, 2, 3]).buffer, type: 'audio/mp4' }, cover: null });
   await store.setSpeed(id, 0.8);
   await store.setFavourite(id, true);
-  await store.saveSound(id, sound(6, 60), { trim: false, bass: 4 });
+  await store.saveSound(id, sound(6, 60), { trim: false, bass: 4, bassWay: 2 });
   const [onlyBass] = await store.listSongs();
-  equal([onlyBass.duration, onlyBass.fullDuration, onlyBass.trim, onlyBass.bass], [60, 60, undefined, 4], 'only more bass');
+  equal([onlyBass.duration, onlyBass.fullDuration, onlyBass.trim, onlyBass.bass, onlyBass.bassWay], [60, 60, undefined, 4, 2], 'only more bass');
   await store.saveSound(id, sound(7, 20), { trim: { start: 10, end: 30 }, bass: 0 });
-  equal((await store.listSongs())[0].bass, undefined, 'bass back to normal');
+  const [noBass] = await store.listSongs();
+  equal([noBass.bass, noBass.bassWay], [undefined, undefined], 'bass back to normal');
   await store.saveSound(id, sound(8, 10), { trim: { start: 5, end: 15 }, bass: -2 });      // editing again must not lose the original
   store.close();
   store = await openStore(NAME);

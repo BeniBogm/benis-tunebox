@@ -110,16 +110,16 @@ class Store {
   }
 
   /** `sound` is {buffer, type, duration} and `edits` says how it was made: {trim: {start, end}, bass}. null brings the original back. */
-  saveSound(id, sound, { trim, bass } = {}) {
+  saveSound(id, sound, { trim, bass, bassWay } = {}) {
     return this.#write(['songs', 'sounds', 'originals'], async get => {
       const song = await answer(get('songs').get(id));
       const full = await answer(get('originals').get(id));
       if (!song || (!sound && !full)) return;
-      const { trim: oldTrim, bass: oldBass, fullDuration = song.duration, ...rest } = song;
+      const { trim: oldTrim, bass: oldBass, bassWay: oldWay, fullDuration = song.duration, ...rest } = song;
       if (sound) {
         if (!full) get('originals').put(await answer(get('sounds').get(id)));
         get('sounds').put({ id, buffer: sound.buffer, type: sound.type });
-        get('songs').put({ ...rest, duration: sound.duration, fullDuration, ...(trim && { trim }), ...(bass && { bass }) });
+        get('songs').put({ ...rest, duration: sound.duration, fullDuration, ...(trim && { trim }), ...(bass && { bass, bassWay }) });
       } else {
         get('sounds').put(full);
         get('originals').delete(id);

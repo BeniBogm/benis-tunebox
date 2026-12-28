@@ -20,21 +20,50 @@ async function withoutEncoder(work) {
   globalThis.AudioEncoder = undefined;
   try { return await work(); } finally { globalThis.AudioEncoder = real; }
 }
-/** How much stronger the bass got compared with the rest. */
-const gained = (now, before) => (strength(now, 60, 1, 4) - strength(now, 1000, 1, 4)) - (strength(before, 60, 1, 4) - strength(before, 1000, 1, 4));
+const change = (now, before, hz) => strength(now, hz, 1, 4) - strength(before, hz, 1, 4);
 
-test('bass: more gives more bass and less gives less, and the rest stays', async () => {
-  const song = makeTones({ seconds: 5, tones: [[60, 0.45], [1000, 0.45]] });
-  const before = await open(song), more = await changeBass(song, 10), less = await changeBass(song, -10), bit = await changeBass(song, 3);
-  const up = gained(await open(blobOf(more)), before), down = gained(await open(blobOf(less)), before), little = gained(await open(blobOf(bit)), before);
-  ok(up > 7, `most bass: ${up.toFixed(1)} dB`);
-  ok(down < -9, `least bass: ${down.toFixed(1)} dB`);
-  ok(little > 1.5 && little < up, `a bit: ${little.toFixed(1)} dB`);
-  near(strength(await open(blobOf(less)), 1000, 1, 4), strength(before, 1000, 1, 4), 1, 'the rest with less bass');
+test('bass: every step up gives more, and the most is a lot', async () => {
+  const song = makeTones({ seconds: 5, tones: [[60, 0.45], [1000, 0.45]] }), before = await open(song);
+  const over = [];      // how much the bass grew compared with the rest
+  for (const level of [-10, -4, 1, 5, 10, 15, 20]) {
+    const now = await open(blobOf(await changeBass(song, level)));
+    over.push(change(now, before, 60) - change(now, before, 1000));
+  }
+  const words = over.map(v => v.toFixed(1)).join(', ');
+  ok(over.every((v, i) => i === 0 || v > over[i - 1] + 1), `always more: ${words}`);
+  ok(over[0] < -12 && over[4] > 9 && over[6] > 18, `strong enough: ${words}`);
+});
+
+test('bass: the bass itself gets louder, not only the rest quieter', async () => {
+  const song = makeTones({ seconds: 5, tones: [[60, 0.3], [1000, 0.4]] }), before = await open(song);
+  const half = await open(blobOf(await changeBass(song, 10))), most = await open(blobOf(await changeBass(song, 20)));
+  ok(change(half, before, 60) > 7 && change(most, before, 60) > 7, `bass: ${change(half, before, 60).toFixed(1)}, ${change(most, before, 60).toFixed(1)}`);
+  ok(change(half, before, 1000) > -8, `the rest at +10: ${change(half, before, 1000).toFixed(1)}`);
+});
+
+test('bass: nothing goes missing between the bass and the rest', async () => {
+  const song = makeTones({ seconds: 5, tones: [[60, 0.1], [150, 0.1], [220, 0.1], [300, 0.1], [1000, 0.1]] }), before = await open(song);
+  for (const level of [-5, 1, 3, 6]) {
+    const now = await open(blobOf(await changeBass(song, level)));
+    const [bass, a, b, c, rest] = [60, 150, 220, 300, 1000].map(hz => change(now, before, hz));
+    ok([a, b, c].every(v => v > Math.min(bass, rest) - 1.5), `at ${level}: ${[bass, a, b, c, rest].map(v => v.toFixed(1))}`);
+  }
+});
+
+test('bass: a slowed song sounds the same in the editor as after saving', async () => {
+  // Slowed to 0.8, a 100 Hz sound comes out at 80 Hz. The editor hears that one, saving happens before the slowing.
+  const through = async (hz, speed) => {
+    const sound = await open(makeTones({ seconds: 5, tones: [[hz, 0.2]] })), context = new OfflineAudioContext(2, sound.length, 44100);
+    const player = context.createBufferSource(), steps = bassSteps(context);
+    player.buffer = sound; steps.set(8, speed);
+    player.connect(steps.input); steps.output.connect(context.destination); player.start();
+    return change(await context.startRendering(), sound, hz);
+  };
+  near(await through(160, 0.8), await through(200, 1), 0.3, 'just above the bass');
 });
 
 test('bass: the loudest song does not crackle with the most bass', async () => {
-  const made = await changeBass(makeTones({ seconds: 5, tones: [[60, 0.6], [1000, 0.39]] }), 10);
+  const made = await changeBass(makeTones({ seconds: 5, tones: [[60, 0.6], [1000, 0.39]] }), 20);
   const top = loudest(await open(blobOf(made)));
   ok(top < 1, `loudest moment: ${top.toFixed(2)}`);
 });

@@ -5,10 +5,11 @@ import {
 } from '../vendor/mediabunny/mediabunny.min.mjs';
 import { tryPlaying } from './extract.js';
 
-export const MOST_BASS = 10;                // the slider goes from -10 to 10
+export const LEAST_BASS = -10, MOST_BASS = 20;      // the two ends of the slider
+/** Goes up when the same number starts to sound different, so songs saved the old way can be made again. */
+export const BASS_WAY = 2;
 const LONGEST = 15 * 60;                    // seconds; longer songs would take too much memory on a phone
-// About 20 seconds and 1 second. The browser works in blocks of 128 samples, and only whole blocks fit together exactly.
-const PIECE = 128 * 7000, RUN_UP = 128 * 350;
+const PIECE = 128 * 7000, RUN_UP = 128 * 350;       // samples: about 20 seconds and 1 second
 
 const MESSAGES = {
   bass: 'The bass of this song could not be changed. The song is still the same.',
@@ -20,24 +21,48 @@ export class BassError extends Error {
 
 export const bassName = level => (level === 0 ? 'Normal bass' : level > 0 ? `More bass · +${level}` : `Less bass · −${-level}`);
 
-/** Turns the low sounds up or down, and holds the loudest moments back so more bass does not crackle. */
+// A loud song has no room for more: turned up, it would crackle. So sound above `from` is bent softly and never gets past `top`.
+const ROOM = 64;      // these curves only take sounds from -1 to 1, so everything is made this much smaller first
+const softTop = (from, top) => Float32Array.from({ length: 16385 }, (_, i) => {
+  const x = (i / 8192 - 1) * ROOM, size = Math.abs(x);
+  return Math.sign(x) * (size < from ? size : from + (top - from) * Math.tanh((size - from) / (top - from)));
+});
+let bassTop = null, songTop = null;
+
+/**
+ * Splits the song in two. The bass is pushed hard against a soft top of its own, which makes it big and full, while the
+ * rest is turned down a little to give it space. Then they are put together again.
+ */
 export function bassSteps(context) {
-  const room = context.createGain(), low = context.createBiquadFilter(), limit = context.createDynamicsCompressor();
-  low.type = 'lowshelf';
-  limit.knee.value = 0;
-  limit.attack.value = 0.003;
-  limit.release.value = 0.15;
-  room.connect(low).connect(limit);
+  bassTop ??= softTop(0.48, 0.8);
+  songTop ??= softTop(0.78, 0.94);
+  const gain = value => { const node = context.createGain(); node.gain.value = value; return node; };
+  const bend = curve => { const node = context.createWaveShaper(); node.curve = curve; return node; };
+  const filters = [];
+  const filter = (type, pitch, q) => {
+    const node = context.createBiquadFilter();
+    node.type = type;
+    node.Q.value = q;
+    filters.push([node, pitch]);
+    return node;
+  };
+  // Two of the same after each other make halves that fit together again without a dip where they meet.
+  const steep = (from, type, pitch) => from.connect(filter(type, pitch, -3.01)).connect(filter(type, pitch, -3.01));
+
+  const input = gain(1), push = gain(1 / ROOM), rest = gain(1), together = gain(1 / ROOM), output = bend(songTop);
+  const bass = steep(input, 'lowpass', 150).connect(push).connect(bend(bassTop));
+  steep(bass, 'lowpass', 260).connect(together);                                    // takes the buzz off
+  steep(input, 'highpass', 150).connect(filter('allpass', 260, Math.SQRT1_2))       // and this keeps the rest in step with it
+    .connect(rest).connect(together);
+  together.connect(output);
   return {
-    input: room, output: limit,
+    input, output,
     /** `speed` is how fast the sound is already playing: slowed songs have their bass lower down. */
     set(level, speed = 1) {
-      const db = level * 1.5, up = Math.max(0, db);
-      room.gain.value = 10 ** (-up / 2 / 20);
-      low.gain.value = db;
-      low.frequency.value = 150 * speed;
-      limit.threshold.value = -Math.min(6, up);
-      limit.ratio.value = up ? 20 : 1;
+      const up = Math.max(0, level) / MOST_BASS;
+      push.gain.value = 10 ** ((level > 0 ? 34 * up : 1.5 * level) / 20) / ROOM;
+      rest.gain.value = 10 ** ((-16 * up ** 1.4) / 20);
+      for (const [node, pitch] of filters) node.frequency.value = pitch * speed;
     },
   };
 }

@@ -1,4 +1,4 @@
-import { changeBass } from './bass.js';
+import { BASS_WAY, changeBass } from './bass.js';
 import { COLOURS, applyBackground, preparePhoto, readChoice, saveChoice } from './background.js';
 import { coverFrom, coverFromPhoto } from './cover.js';
 import { openStore } from './db.js';
@@ -434,11 +434,12 @@ const editSong = attempt(async song => {
     onPreview: () => player.pause(),
     onSave: async now => {
       const whole = now.start < 0.05 && now.end > total - 0.05;
-      const newSound = Math.abs(now.start - old.start) > 0.01 || Math.abs(now.end - old.end) > 0.01 || now.bass !== old.bass;
+      const newSound = Math.abs(now.start - old.start) > 0.01 || Math.abs(now.end - old.end) > 0.01 || now.bass !== old.bass
+        || (now.bass !== 0 && song.bassWay !== BASS_WAY);
       if (newSound) {
         let made = whole ? null : await trimSound(sound, now.start, now.end);
         if (now.bass) made = await changeBass(made ? new Blob([made.buffer], { type: made.type }) : sound, now.bass);
-        await store.saveSound(song.id, made, { trim: !whole && { start: now.start, end: now.end }, bass: now.bass });
+        await store.saveSound(song.id, made, { trim: !whole && { start: now.start, end: now.end }, bass: now.bass, bassWay: BASS_WAY });
       }
       if (now.speed !== old.speed) await store.setSpeed(song.id, now.speed);
       await refresh();

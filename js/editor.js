@@ -1,5 +1,5 @@
 // The "Edit song" sheet: keep only the part you like, make it slower or faster, and change the bass.
-import { MOST_BASS, bassName, bassSteps } from './bass.js';
+import { LEAST_BASS, MOST_BASS, bassName, bassSteps } from './bass.js';
 import { setSpeed } from './player.js';
 import { soundWave } from './trim.js';
 import { el, icon, openSheet, setIcon } from './ui.js';
@@ -161,7 +161,7 @@ export function openEditor({ name, sound, total, start, end, speed, bass, onPrev
       onChange: () => { setSpeed(audio, now.speed); hearBass(); },
     }),
     slider({
-      key: 'bass', label: 'Bass', min: -MOST_BASS, max: MOST_BASS, step: 1, normal: 0, low: 'Less', high: 'More', words: bassName,
+      key: 'bass', label: 'Bass', min: LEAST_BASS, max: MOST_BASS, step: 1, normal: 0, low: 'Less', high: 'More', words: bassName,
       onChange: hearBass,
     }),
   ];
