@@ -5,6 +5,8 @@ import { openStore } from './db.js';
 import { openEditor } from './editor.js';
 import { extractSong } from './extract.js';
 import { Player } from './player.js';
+import { Shared } from './shared.js';
+import { doingLine, invitedWith, joinScreen, sharedMenu } from './shared-screen.js';
 import { statsScreen } from './stats-screen.js';
 import { Tally, addUp, byPlays } from './stats.js';
 import { trimSound } from './trim.js';
@@ -24,7 +26,7 @@ const state = {
   query: '',
   source: null,       // what is playing: 'songs' or a playlist id
 };
-let store, player, picking = false;
+let store, player, shared, picking = false, invited = null;
 // Asked once at the start: an update can arrive while the app is open, but it only runs from the next time.
 const runningVersion = Promise.resolve(globalThis.caches?.keys())
   .then(names => names?.find(n => n.startsWith('benis-tunebox-'))?.slice('benis-tunebox-'.length), () => null);
@@ -33,16 +35,19 @@ const songById = id => state.songs.find(s => s.id === id);
 const listById = id => autoLists().find(p => p.id === id) ?? state.playlists.find(p => p.id === id);
 const playTime = song => song.duration / (song.speed ?? 1);
 const songsIn = list => list.songIds.map(songById).filter(Boolean);
-const idsOf = source => source === 'songs' ? state.songs.map(s => s.id) : listById(source)?.songIds;
+const ownSongs = () => state.songs.filter(s => !s.shared);      // the others live in the shared playlist
+const idsOf = source => source === 'songs' ? ownSongs().map(s => s.id) : listById(source)?.songIds;
+const homeOf = song => (song?.shared ? SHARED : 'songs');
 
-// Two playlists that fill themselves.
-const MOST_PLAYED = 'auto:most';
+// Playlists that fill themselves.
+const MOST_PLAYED = 'auto:most', SHARED = 'auto:shared';
 function autoLists() {
   const played = addUp(state.listens).songs.filter(s => s.plays && songById(s.id)).sort(byPlays).slice(0, 25);
   return [
     { id: 'auto:favourites', auto: 'heartFull', name: 'Favourites', songIds: state.songs.filter(s => s.favourite).map(s => s.id) },
     { id: MOST_PLAYED, auto: 'stats', name: 'Most played', songIds: played.map(s => s.id) },
-  ];
+    shared.exists && { id: SHARED, auto: 'people', name: 'Shared', songIds: shared.songs.map(s => `shared-${s.id}`).filter(songById) },
+  ].filter(Boolean);
 }
 
 // Runs something the user asked for, and says so in plain words if it fails.
@@ -94,8 +99,14 @@ function tile(id, extra = '') {
   if (id) whenSeen.observe(node);
   return node;
 }
-const nameLines = song => el('span', { class: 'row-text' },
-  el('span', { class: 'row-name' }, song.name), song.artist && el('span', { class: 'small soft cut' }, song.artist));
+const addedBy = song => {
+  const known = song.shared && shared.songs.find(s => s.id === song.shared);
+  return known && `from ${known.by === shared.me?.id ? 'you' : known.byName}`;
+};
+const nameLines = song => {
+  const about = [song.artist, addedBy(song)].filter(Boolean).join(' · ');
+  return el('span', { class: 'row-text' }, el('span', { class: 'row-name' }, song.name), about && el('span', { class: 'small soft cut' }, about));
+};
 function listTile(list, extra = '') {
   if (list.auto) return el('div', { class: `tile auto ${extra}` }, icon(list.auto));
   const ids = songsIn(list).map(s => s.id);
@@ -155,29 +166,31 @@ function render() {
 function headerActions(list) {
   const button = (name, label, onclick) => el('button', { class: 'icon strong', 'aria-label': label, onclick }, icon(name));
   if (list && state.ordering) return [el('button', { class: 'text-button', onclick: () => { state.ordering = false; render(); } }, 'Done')];
+  if (list?.id === SHARED && shared.joined) return [button('dots', 'More for the shared playlist', openSharedMenu)];
   if (list?.auto) return [];
   if (list) return [button('dots', `More for ${list.name}`, () => listMenu(list))];
-  if (state.tab === 'songs' && state.songs.length) return [button('plus', 'Import videos', () => $('picker').click())];
+  if (state.tab === 'songs' && ownSongs().length) return [button('plus', 'Import videos', () => $('picker').click())];
   if (state.tab === 'playlists' && (state.playlists.length || state.songs.length)) return [button('plus', 'New playlist', newPlaylist)];
   return [];
 }
 
 function songsScreen() {
-  if (!state.songs.length) {
+  const songs = ownSongs();
+  if (!songs.length) {
     return [installCard(), empty('No songs yet', 'Save a video to your phone, then import it here.', 'Import videos', () => $('picker').click())];
   }
   const rows = el('ul', { class: 'rows' });
   const none = el('p', { class: 'soft center' });
   const fill = () => {
     const words = state.query.trim().toLowerCase();
-    const found = state.songs.filter(s => `${s.name}\n${s.artist ?? ''}`.toLowerCase().includes(words));
+    const found = songs.filter(s => `${s.name}\n${s.artist ?? ''}`.toLowerCase().includes(words));
     rows.replaceChildren(...found.map(s => songRow(s, 'songs')));
     none.textContent = found.length ? '' : `Nothing found for “${state.query.trim()}”.`;
     showPlaying();
   };
-  if (state.songs.length < SEARCH_FROM) state.query = '';
+  if (songs.length < SEARCH_FROM) state.query = '';
   fill();
-  if (state.songs.length < SEARCH_FROM) return [installCard(), rows];
+  if (songs.length < SEARCH_FROM) return [installCard(), rows];
   const input = el('input', { class: 'field', type: 'search', placeholder: 'Search', 'aria-label': 'Search songs', autocomplete: 'off', enterkeyhint: 'search' });
   input.value = state.query;
   input.addEventListener('input', () => { state.query = input.value; fill(); });
@@ -185,16 +198,23 @@ function songsScreen() {
 }
 
 function playlistsScreen() {
-  if (!state.playlists.length && !state.songs.length) return [empty('No playlists yet', 'Group your songs any way you like.', 'New playlist', newPlaylist)];
+  if (!state.playlists.length && !state.songs.length && !shared.exists) return [empty('No playlists yet', 'Group your songs any way you like.', 'New playlist', newPlaylist)];
   return [el('ul', { class: 'grid' }, [...autoLists(), ...state.playlists].map(list => el('li', {},
-    el('button', { class: 'album', onclick: () => { state.listId = list.id; render(); } },
+    el('button', { class: 'album', onclick: () => { state.listId = list.id; render(); if (list.id === SHARED) shared.sync(); } },
       listTile(list, 'fill'),
       el('span', { class: 'row-name' }, list.name),
-      el('span', { class: 'small soft' }, count(songsIn(list).length, 'song'))))))];
+      el('span', { class: 'small soft' }, list.id === SHARED && !shared.joined ? 'With your friends' : count(songsIn(list).length, 'song'))))))];
 }
 
 function playlistScreen(list) {
+  const isShared = list.id === SHARED;
+  if (isShared && !shared.joined) return joinScreen({ shared, code: invited, onStep: () => { if (shared.joined) invited = null; render(); } });
   const songs = songsIn(list);
+  const doing = isShared && el('p', { class: 'small soft center doing', id: 'doing', role: 'status' }, doingLine(shared));
+  if (isShared && !songs.length) {
+    if (shared.songs.length) return [doing, el('div', { class: 'empty' }, icon('people'), el('h2', {}, 'Your friends’ songs are on their way'))];
+    return [doing, empty('Nothing in here yet', 'Add a song, and everyone in the group gets it.', 'Add songs', pickSongsToShare)];
+  }
   if (!songs.length && list.auto) {
     return [el('div', { class: 'empty' }, icon(list.auto === 'stats' ? 'stats' : 'heart'), el('h2', {}, 'Nothing in here yet'),
       el('p', { class: 'soft' }, list.id === MOST_PLAYED ? 'The songs you play the most show up here by themselves.' : 'Tap the heart on a song you like and it shows up here.'))];
@@ -215,6 +235,7 @@ function playlistScreen(list) {
     play(list.id, list.songIds[shuffle ? Math.floor(Math.random() * list.songIds.length) : 0]);
   };
   return [
+    doing,
     el('div', { class: 'list-head' },
       listTile(list, 'huge'),
       el('p', { class: 'small soft' }, `${count(songs.length, 'song')} · ${time(total)}`),
@@ -222,7 +243,7 @@ function playlistScreen(list) {
         el('button', { class: 'button accent', onclick: () => start(false) }, icon('play'), 'Play'),
         el('button', { class: 'button', onclick: () => start(true) }, icon('shuffle'), 'Shuffle'))),
     rows,
-    !list.auto && el('button', { class: 'text-button wide', onclick: () => pickSongs(list) }, icon('plus'), 'Add songs'),
+    (!list.auto || isShared) && el('button', { class: 'text-button wide', onclick: () => (isShared ? pickSongsToShare() : pickSongs(list)) }, icon('plus'), 'Add songs'),
   ];
 }
 
@@ -256,7 +277,7 @@ function installCard() {
 const showStats = () => statsScreen({
   listens: state.listens, songById, tile, choice: state.stats,
   onChoice: changes => { Object.assign(state.stats, changes); render(); },
-  onPlay: id => play('songs', id),
+  onPlay: id => play(homeOf(songById(id)), id),
 });
 
 // ---------- settings ----------
@@ -303,7 +324,7 @@ function settingsScreen() {
       isPhoto && el('label', { class: 'line' }, el('span', {}, 'Darken'), darken)),
     el('section', { class: 'group' },
       el('h2', {}, 'On this phone'),
-      el('div', { class: 'line' }, el('span', {}, 'Songs'), el('span', { class: 'soft' }, String(state.songs.length))),
+      el('div', { class: 'line' }, el('span', {}, 'Songs'), el('span', { class: 'soft' }, String(ownSongs().length))),
       el('div', { class: 'line' }, el('span', {}, 'Playlists'), el('span', { class: 'soft' }, String(state.playlists.length))),
       el('div', { class: 'line' }, el('span', {}, 'Space used'), space),
       el('div', { class: 'line' }, el('span', {}, 'App version'), version)),
@@ -326,21 +347,31 @@ const usePhoto = attempt(async file => {
 
 // ---------- menus ----------
 const songMenu = attempt(async (song, source) => {
+  const theirs = !!song.shared, sharedAs = shared.has(song.sharedAs) && song.sharedAs;
   const inList = source !== 'songs' && !listById(source)?.auto && listById(source);
   const isNext = player.state.chosen.includes(song.id);
   const choice = await chooseFrom(song.name, [
     { icon: isNext ? 'minus' : 'playNext', label: isNext ? 'Don’t play next' : 'Play next', value: 'next' },
-    { icon: 'scissors', label: 'Edit: trim, speed and bass', value: 'edit' },
+    !theirs && { icon: 'scissors', label: 'Edit: trim, speed and bass', value: 'edit' },
     { icon: song.favourite ? 'heartFull' : 'heart', label: song.favourite ? 'Remove from favourites' : 'Add to favourites', value: 'favourite' },
-    { icon: 'list', label: 'Add to playlist', value: 'add' },
-    { icon: 'pencil', label: 'Name, artist and cover', value: 'details' },
+    theirs && { icon: 'copy', label: 'Copy to my songs', value: 'copy' },
+    !theirs && { icon: 'list', label: 'Add to playlist', value: 'add' },
+    !theirs && shared.joined && { icon: 'people', label: sharedAs ? 'Remove from Shared' : 'Add to Shared', value: sharedAs ? 'unshare' : 'share' },
+    !theirs && { icon: 'pencil', label: 'Name, artist and cover', value: 'details' },
     inList && { icon: 'minus', label: `Remove from ${inList.name}`, value: 'remove' },
-    { icon: 'trash', label: 'Delete song', value: 'delete', danger: true },
+    !theirs && { icon: 'trash', label: 'Delete song', value: 'delete', danger: true },
+    theirs && shared.mayRemove(song.shared) && { icon: 'trash', label: 'Remove for everyone', value: 'unshare', danger: true },
   ]);
   if (choice === 'next') playNext(song, isNext);
   if (choice === 'edit') await editSong(song);
   if (choice === 'favourite') await toggleFavourite(song);
   if (choice === 'add') await addToPlaylist(song);
+  if (choice === 'copy') await copyToMine(song);
+  if (choice === 'share') shareSongs([song]);
+  if (choice === 'unshare' && await askYes({ title: `Remove “${song.name}” from Shared?`, text: 'It goes away for everyone in the group.', action: 'Remove' })) {
+    await shared.remove(song.shared ?? sharedAs);
+    toast('Removed from Shared');
+  }
   if (choice === 'details') await editDetails(song);
   if (choice === 'remove') {
     await store.setPlaylistSongs(inList.id, inList.songIds.filter(id => id !== song.id));
@@ -356,7 +387,7 @@ const songMenu = attempt(async (song, source) => {
 
 function playNext(song, isNext) {
   if (isNext) return player.dontPlayNext(song.id);
-  if (!player.state.id) return play('songs', song.id);
+  if (!player.state.id) return play(homeOf(song), song.id);
   const before = player.state.chosen.at(-1);
   player.playNext(song.id);
   if (!player.state.chosen.includes(song.id)) return;      // nothing was playing, so it started right away
@@ -449,6 +480,50 @@ const editSong = attempt(async song => {
   if (saved) toast('Saved');
 });
 
+// ---------- the shared playlist ----------
+const openSharedMenu = attempt(() => sharedMenu({ shared, onAdd: pickSongsToShare }));
+
+const pickSongsToShare = attempt(async () => {
+  const mine = ownSongs().filter(s => !shared.has(s.sharedAs));
+  if (!mine.length) return toast(ownSongs().length ? 'All your songs are in here already.' : 'Import a song first.');
+  const picked = await pickFrom(mine, new Set(), 'Share');
+  if (picked?.size) shareSongs(mine.filter(s => picked.has(s.id)));
+});
+
+let sending = Promise.resolve();      // one after another, also if you share more while the first ones are on their way
+function shareSongs(songs) {
+  sending = sending.then(attempt(async () => {
+    for (const [i, song] of songs.entries()) await shared.share(song, songs.length - i);
+    toast(songs.length === 1 ? `“${songs[0].name}” is in Shared now` : `${songs.length} songs are in Shared now`);
+  }));
+}
+
+async function copyToMine(song) {
+  const [sound, cover] = await Promise.all([store.getAudio(song.id), store.getCover(song.id)]);
+  const parts = async blob => blob && { buffer: await blob.arrayBuffer(), type: blob.type };
+  await store.addSong({ name: song.name, artist: song.artist, duration: song.duration, speed: song.speed, audio: await parts(sound), cover: await parts(cover) });
+  await refresh();
+  toast('Copied to your songs');
+}
+
+/** Shows what came in or went out, without disturbing what you are doing on another screen. */
+async function sharedChanged() {
+  [state.songs, state.playlists] = await Promise.all([store.listSongs(), store.listPlaylists()]);
+  if (state.tab === 'playlists' && !state.ordering) render(); else showPlaying();
+  followSource();
+}
+
+/** Opened with an invite link. */
+function useInvite() {
+  const code = invitedWith();
+  if (!code || !shared.exists) return;
+  if (!('standalone' in navigator)) history.replaceState(null, '', location.pathname);      // on an iPhone it may still be needed for the Home Screen
+  if (shared.joined) return toast('You are in the group already.');
+  invited = code;
+  state.tab = 'playlists';
+  state.listId = SHARED;
+}
+
 const listMenu = attempt(async list => {
   const choice = await chooseFrom(list.name, [
     { icon: 'plus', label: 'Add songs', value: 'add' },
@@ -494,11 +569,19 @@ const newPlaylist = attempt(async () => {
 });
 
 const pickSongs = attempt(async list => {
-  if (!state.songs.length) return toast('Import a song first.');
-  const picked = new Set(list.songIds);
+  if (!ownSongs().length) return toast('Import a song first.');
+  const picked = await pickFrom(ownSongs(), new Set(list.songIds), 'Done');
+  if (!picked) return;
+  const kept = list.songIds.filter(id => picked.has(id));
+  await store.setPlaylistSongs(list.id, [...kept, ...[...picked].filter(id => !kept.includes(id))]);
+  await refresh();
+});
+
+/** Lets you tick songs. Gives back the ticked ones, or null if you closed it. */
+async function pickFrom(songs, picked, action) {
   const sheet = openSheet('Add songs', el('div', { class: 'stack tall' },
     el('h2', {}, 'Add songs'),
-    el('ul', { class: 'rows scroll' }, state.songs.map(s => {
+    el('ul', { class: 'rows scroll' }, songs.map(s => {
       const row = el('button', {
         class: 'row-main', role: 'checkbox', 'aria-checked': String(picked.has(s.id)),
         onclick: () => {
@@ -508,12 +591,9 @@ const pickSongs = attempt(async list => {
       }, tile(s.id), nameLines(s), el('span', { class: 'tick' }, icon('check')));
       return el('li', { class: 'row' }, row);
     })),
-    el('button', { class: 'button accent', onclick: () => sheet.close(true) }, 'Done')));
-  if (!await sheet.closed) return;
-  const kept = list.songIds.filter(id => picked.has(id));
-  await store.setPlaylistSongs(list.id, [...kept, ...[...picked].filter(id => !kept.includes(id))]);
-  await refresh();
-});
+    el('button', { class: 'button accent', onclick: () => sheet.close(true) }, action)));
+  return await sheet.closed ? picked : null;
+}
 
 // ---------- importing ----------
 const importFiles = attempt(async files => {
@@ -629,6 +709,7 @@ function showPlaying() {
   setIcon(full.play, playing ? 'pause' : 'play', playing ? 'Pause' : 'Play');
   setIcon(full.heart, song?.favourite ? 'heartFull' : 'heart', song?.favourite ? 'Remove from favourites' : 'Add to favourites');
   full.heart.classList.toggle('on', !!song?.favourite);
+  full.edit.hidden = !!song?.shared;
   full.speed.textContent = speed === 1 ? '' : `${speed}×`;
   setIcon(full.shuffle, 'shuffle', 'Shuffle');
   full.shuffle.setAttribute('aria-pressed', String(shuffle));
@@ -702,6 +783,8 @@ async function start() {
   $('tab-settings').append(icon('settings'), 'Settings');
 
   store = await openStore();
+  shared = new Shared({ store, forget: async id => { await store.deleteSong(id); player.songDeleted(id); forgetCover(id); } });
+  await shared.open();
   const photo = await store.getPhoto();
   if (photo) {
     background.photoUrl = URL.createObjectURL(photo);
@@ -744,7 +827,7 @@ async function start() {
   if (navigator.serviceWorker) {
     updateByItself({
       now: () => ({
-        busy: picking || state.ordering || !!state.query || !!document.querySelector('dialog[open]'),
+        busy: picking || !!shared.doing || state.ordering || !!document.querySelector('dialog[open]') || [...view.querySelectorAll('input.field')].some(i => i.value),
         playing: player.state.playing, loaded: !!player.state.id,
       }),
       reload: () => { sessionStorage.setItem('updated', state.tab); location.reload(); },
@@ -757,7 +840,18 @@ async function start() {
     if (TITLES[cameFrom]) state.tab = cameFrom;
     toast('Updated to the newest version');
   }
+
+  shared.addEventListener('change', attempt(sharedChanged));
+  shared.addEventListener('progress', () => { const line = $('doing'); if (line) line.textContent = doingLine(shared); });
+  shared.addEventListener('out', () => toast('You are not in the group any more.'));
+  shared.addEventListener('problem', e => toast(e.detail));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) shared.sync(); });
+  setInterval(() => { if (!document.hidden && state.listId === SHARED) shared.sync(); }, 60_000);
+  window.addEventListener('hashchange', () => { useInvite(); render(); });
+  useInvite();
+
   await refresh();
+  shared.sync();
 }
 
 start().catch(e => {
