@@ -54,9 +54,8 @@ class Store {
   }
 
   // ---------- songs ----------
-  /** `shared` is the song's number in the shared playlist, for songs that come from there. */
-  addSong({ id = crypto.randomUUID(), name, artist, duration, audio, cover, speed, shared, addedAt = this.#now() }) {
-    const song = { id, name: clean(name), artist: tidy(artist), duration, addedAt, hasCover: !!cover, ...(speed && speed !== 1 && { speed }), ...(shared && { shared }) };
+  addSong({ name, artist, duration, audio, cover }) {
+    const song = { id: crypto.randomUUID(), name: clean(name), artist: tidy(artist), duration, addedAt: this.#now(), hasCover: !!cover };
     return this.#write(SONG_STORES, get => {
       get('songs').put(song);
       get('sounds').put({ id: song.id, buffer: audio.buffer, type: audio.type });
@@ -103,9 +102,6 @@ class Store {
   setFavourite(id, favourite) { return this.#change('songs', id, { favourite }); }
 
   setSpeed(id, speed) { return this.#change('songs', id, { speed }); }
-
-  /** Remembers that this song of yours is in the shared playlist too. */
-  setSharedAs(id, sharedAs) { return this.#change('songs', id, { sharedAs }); }
 
   /** The whole song as it was imported, even if it has been edited. */
   async getFullAudio(id) {
@@ -172,10 +168,6 @@ class Store {
   }
 
   listListening() { return this.#read('listens', s => s.getAll()); }
-
-  // ---------- other things to remember ----------
-  async getSetting(id) { return (await this.#read('settings', s => s.get(id)))?.value; }
-  saveSetting(id, value) { return this.#write(['settings'], get => { get('settings').put({ id, value }); }); }
 
   // ---------- background photo ----------
   savePhoto({ buffer, type }) {
